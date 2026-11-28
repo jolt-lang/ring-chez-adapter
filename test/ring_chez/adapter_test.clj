@@ -4516,7 +4516,7 @@
                           (= :timeout-ms (:key (ex-data e))))))]
     (try
       (check "force budget: a negative one is refused" true (refused? {:timeout-ms -1}))
-      (check "force budget: a missing one is refused" true (refused? {}))
+      (check "force budget: a nil one is refused" true (refused? {:timeout-ms nil}))
       (check "force budget: a fractional one is refused" true (refused? {:timeout-ms 1.5}))
       (check "force budget: a refused call stops nothing" 200
              (:status (http/get (str "http://127.0.0.1:" port "/"))))
@@ -4530,7 +4530,14 @@
       (check "force budget: a later call finds it done" :stopped
              (adapter/force-stop! server {:timeout-ms 0}))
       (check "force budget: stop-server afterwards returns nil" nil (adapter/stop-server server))
-      (finally (adapter/stop-server server)))))
+      (finally (adapter/stop-server server))))
+  ;; no budget given: the default one applies, from either arity
+  (doseq [[label stop!] [["no opts" #(adapter/force-stop! %)]
+                         ["empty opts" #(adapter/force-stop! % {})]]]
+    (let [server (adapter/run-server handler {:port 0})]
+      (try
+        (check (str "force budget: " label " uses the default") :stopped (stop! server))
+        (finally (adapter/stop-server server))))))
 
 ;; The context must outlive every connection that can still reach SSL_new, and
 ;; be freed once however many stops run: here a handler is still inside a

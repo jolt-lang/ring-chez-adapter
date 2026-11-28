@@ -270,8 +270,8 @@ a `stop-server` call is already in (that call then ends as it would have), and
 answers `:stopped` once nothing of the server is in service: every listen
 socket is closed, so the port can be bound again without `:reuse-port`; every
 acceptor has left, so no accept can still race in; and every connection is
-shut down. `:timeout-ms` is required, a nonnegative integer: one budget on the
-monotonic clock for the whole call, and `0` starts the teardown and answers
+shut down. `:timeout-ms` is a nonnegative integer, default 5000: one budget on
+the monotonic clock for the whole call, and `0` starts the teardown and answers
 without waiting. When the budget runs out first the answer is `:incomplete`,
 and nothing is cancelled: the teardown finishes as soon as whatever held it can
 move on, and a later call answers `:stopped`. The teardown runs on its own

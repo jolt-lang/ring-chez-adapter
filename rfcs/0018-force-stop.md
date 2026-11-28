@@ -101,7 +101,7 @@ and the acceptors as before, and throws the first fault the pass met.
 
 ### `force-stop!`
 
-Validates `:timeout-ms` (a nonnegative integer), sets a deadline on the
+Validates `:timeout-ms` (a nonnegative integer, default 5000), sets a deadline on the
 monotonic clock, marks a force (which ends any drain in progress), asks for
 teardown, starts a pass on its own thread, and polls `stopped?` until it holds
 or the deadline passes. `stopped?` reads the fd states, which only the code
@@ -150,7 +150,7 @@ starts the teardown and answers at once. `:incomplete` cancels nothing.
   server on the port serves. The pre-change rule fails these checks.
 - An acceptor held inside `accept()`: `:incomplete` at a 400 ms deadline, and
   `:stopped` on a later call once it can leave.
-- The budget: refused when negative, missing or fractional; `0` answers at
+- The budget: refused when negative, nil or fractional; 5000 when not given; `0` answers at
   once and the teardown it started finishes without another call.
 - TLS, both strategies: a graceful stop and `force-stop!` together, then
   both again, free the context once.

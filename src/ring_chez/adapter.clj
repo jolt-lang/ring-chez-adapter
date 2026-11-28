@@ -2248,10 +2248,10 @@
   counted in server-stats as kind :stop, and a socket it leaves uncertain
   keeps the answer :incomplete.
 
-    :timeout-ms  required, a nonnegative integer: one budget on the monotonic
-                 clock for the whole call, not one per socket or thread. 0
-                 starts the teardown and answers where it stands, without
-                 waiting.
+    :timeout-ms  a nonnegative integer, default 5000 (stop-server's drain
+                 default): one budget on the monotonic clock for the whole
+                 call, not one per socket or thread. 0 starts the teardown
+                 and answers where it stands, without waiting.
 
   It skips the drain, including one that a stop-server call is already
   waiting in: that call stops waiting, finds the teardown done or under way,
@@ -2272,19 +2272,20 @@
   fiber serving it — frees it, so (:connections (server-stats server)) can
   stay above zero after :stopped while owners unwind, and a handler that
   never returns keeps its fd for as long as it runs. See stop-server."
-  [server {:keys [timeout-ms]}]
-  (when-not (and (int? timeout-ms) (not (neg? timeout-ms)))
-    (throw (ex-info "force-stop!: :timeout-ms must be a nonnegative integer"
-                    {:key :timeout-ms :given timeout-ms})))
-  ;; nanoseconds, so the budget is not cut short by up to a millisecond of
-  ;; rounding; capped (at ~31 years) so the sum cannot overflow
-  (let [deadline (+ (System/nanoTime) (* (min timeout-ms 1000000000000) 1000000))]
-    (reset! (get-in server [:stop :force?]) true)
-    (request-teardown! server)
-    (async/thread (teardown-pass! server))
-    (loop []
-      (let [left (- deadline (System/nanoTime))]
-        (cond
-          (stopped? server) :stopped
-          (not (pos? left)) :incomplete
-          :else (do (Thread/sleep (min 5 (inc (quot left 1000000)))) (recur)))))))
+  ([server] (force-stop! server nil))
+  ([server {:keys [timeout-ms] :or {timeout-ms 5000}}]
+   (when-not (and (int? timeout-ms) (not (neg? timeout-ms)))
+     (throw (ex-info "force-stop!: :timeout-ms must be a nonnegative integer"
+                     {:key :timeout-ms :given timeout-ms})))
+   ;; nanoseconds, so the budget is not cut short by up to a millisecond of
+   ;; rounding; capped (at ~31 years) so the sum cannot overflow
+   (let [deadline (+ (System/nanoTime) (* (min timeout-ms 1000000000000) 1000000))]
+     (reset! (get-in server [:stop :force?]) true)
+     (request-teardown! server)
+     (async/thread (teardown-pass! server))
+     (loop []
+       (let [left (- deadline (System/nanoTime))]
+         (cond
+           (stopped? server) :stopped
+           (not (pos? left)) :incomplete
+           :else (do (Thread/sleep (min 5 (inc (quot left 1000000)))) (recur))))))))
