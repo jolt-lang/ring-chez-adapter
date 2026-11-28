@@ -4124,6 +4124,451 @@
 (defn test-stop-leaves-nothing-behind-threads []
   (stop-leaves-nothing-behind :threads 8641))
 
+;; --- force-stop! -------------------------------------------------------------------
+;; stop-server drains first, and a handler that never returns, or a stop that
+;; throws or stalls before its teardown, used to leave the listen socket bound
+;; and every connection served. force-stop! skips the drain, runs the shared
+;; teardown on its own thread, and answers :stopped only when the fd states
+;; say so — or :incomplete by its one deadline. Every test here uses port 0,
+;; bounded waits and a finally that lets every held party go.
+
+(defn- ms-since [t0] (quot (- (System/nanoTime) t0) 1000000))
+
+(defn- wait-until
+  "Ask pred every 5ms until it answers truthy or ms pass; its last answer."
+  [ms pred]
+  (let [t0 (System/nanoTime)]
+    (loop []
+      (or (pred)
+          (when (< (ms-since t0) ms)
+            (Thread/sleep 5)
+            (recur))))))
+
+(defn- index-of [v x] (first (keep-indexed (fn [i y] (when (= x y) i)) v)))
+
+(defn- exchanges?
+  "Does fd still get an answer to a request? A send the peer refuses, EOF and
+  a read that times out all mean no."
+  [fd]
+  (let [r (try (client-send fd "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+               (or (client-recv fd) "")
+               (catch Throwable _ ""))]
+    (str/starts-with? r "HTTP/1.1")))
+
+(defn- reads-eof?
+  "Does a read on fd find the server's end shut — EOF — rather than wait out
+  the client's receive timeout (nil)?"
+  [fd]
+  (= "" (client-recv fd)))
+
+(defn- serves-on?
+  "Does a new server bound to port answer two requests over one keep-alive
+  connection? Stopped before this returns."
+  [port strategy]
+  (try
+    (let [s (adapter/run-server handler {:port port :strategy strategy})]
+      (try
+        (let [fd (client-connect port 3000)]
+          (try
+            (every? (fn [_]
+                      (client-send fd "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+                      (str/includes? (or (client-recv fd) "") "hello get"))
+                    (range 2))
+            (finally (client-close fd))))
+        (finally (adapter/stop-server s))))
+    (catch Throwable t
+      (println "  [rebind on" port ":" (str t) "]")
+      false)))
+
+(defn- holding-handler
+  "Answers /hold only once hold closes, with Connection: close, and anything
+  else at once. entered gets whether /hold's handler runs on a fiber;
+  returned goes true once it stops waiting."
+  [hold entered returned]
+  (fn [req]
+    (if (= "/hold" (:uri req))
+      (do (deliver entered (boolean (jolt.host/current-fiber)))
+          (a/<!! hold)
+          (reset! returned true)
+          {:status 200 :headers {"Connection" "close"} :body "released"})
+      {:status 200 :body "ok"})))
+
+(def ^:private force-configs
+  ;; two workers: the held handler takes one, the idle client needs another
+  [["threads" {:strategy :threads :worker-threads 2}]
+   ["fibers" {:strategy :fibers}]
+   ;; the configuration ctk serves with: the handler parks on its own fiber
+   ["fibers on-fiber" {:strategy :fibers :handler-on-fiber true}]])
+
+(defn- force-past-a-stuck-graceful-stop
+  "A handler parked on a channel nobody puts to, a keep-alive client idle
+  beside it, and a graceful stop that cannot finish. graceful! starts that
+  stop and returns what it ends with, as a deref-able. force-stop! must still
+  answer :stopped within its budget, without the handler returning: the port
+  binds again, and the old server shuts both clients' connections — the held
+  one while its handler still runs — and answers neither again."
+  [label opts graceful!]
+  (let [hold     (a/chan)
+        entered  (promise)
+        returned (atom false)
+        server   (adapter/run-server (holding-handler hold entered returned)
+                                     (assoc opts :port 0))
+        port     (:port server)
+        clients  (atom [])
+        label    (str "force " label ": ")]
+    (try
+      (let [held (client-connect port 3000)
+            _    (swap! clients conj held)
+            idle (client-connect port 3000)
+            _    (swap! clients conj idle)]
+        (client-send held "GET /hold HTTP/1.1\r\nHost: t\r\n\r\n")
+        (check (str label "the handler parks " (if (:handler-on-fiber opts) "on its fiber" "on a thread"))
+               (boolean (:handler-on-fiber opts)) (deref entered 3000 :timeout))
+        (client-send idle "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+        (check (str label "a client is served beside it") true
+               (str/ends-with? (or (client-recv idle) "") "ok"))
+        (let [stopping (graceful! server label)
+              t0       (System/nanoTime)
+              r        (adapter/force-stop! server {:timeout-ms 3000})
+              ms       (ms-since t0)]
+          (check (str label ":stopped") :stopped r)
+          (check (str label "inside the 3000ms budget (" ms "ms)") true (< ms 3000))
+          (check (str label "the handler is still parked") false @returned)
+          ;; the held request is never answered either way; what shows the
+          ;; connection is out of service is EOF instead of a 3s silence
+          (check (str label "the held client reads EOF while its handler runs") true
+                 (reads-eof? held))
+          (check (str label "the idle client reads EOF") true (reads-eof? idle))
+          (check (str label "the idle client gets no answer") false (exchanges? idle))
+          (check (str label "the port binds again") true (serves-on? port (:strategy opts)))
+          (check (str label "the graceful stop ends as it would have") :ended
+                 (deref stopping 5000 :timeout))))
+      (finally
+        (a/close! hold)
+        (doseq [fd @clients] (client-close fd))
+        (adapter/stop-server server)))))
+
+(defn- hold-graceful!
+  "A graceful stop held in its drain by the parked handler."
+  [server label]
+  (let [f (future (adapter/stop-server server {:drain-timeout-ms 30000}) :ended)]
+    (wait-until 3000 #(not @(:running server)))
+    (Thread/sleep 50)
+    (check (str label "the graceful stop is held in its drain") false (realized? f))
+    f))
+
+(defn- throw-graceful!
+  "A graceful stop that throws before its teardown, as one whose drain fails."
+  [server label]
+  (let [r (with-redefs [ring-chez.adapter/drain!
+                        (fn [_ _] (throw (ex-info "injected drain fault" {})))]
+            (try (adapter/stop-server server) :returned
+                 (catch Throwable _ :threw)))]
+    (check (str label "the graceful stop throws before its teardown") :threw r)
+    (doto (promise) (deliver :ended))))
+
+(defn test-force-stop-past-a-held-graceful-stop []
+  (doseq [[nm opts] force-configs]
+    (force-past-a-stuck-graceful-stop (str nm ", graceful held") opts hold-graceful!)))
+
+(defn test-force-stop-after-a-graceful-stop-threw []
+  (doseq [[nm opts] force-configs]
+    (force-past-a-stuck-graceful-stop (str nm ", graceful threw") opts throw-graceful!)))
+
+(defn- conn-fds [server] (set (map :conn @(:conns server))))
+
+(defn- await-conn-fd!
+  "The server-side fd of a connection registered after the ones in known."
+  [server known]
+  (wait-until 3000 #(first (remove known (conn-fds server)))))
+
+(defn- arrange-held
+  "A conn whose owner — a worker, or the fiber the handler runs on — is inside
+  /hold. Letting go answers it with Connection: close, and the owner then
+  releases the conn."
+  [server clients hold]
+  (let [known (conn-fds server)
+        fd    (client-connect (:port server) 3000)]
+    (swap! clients conj fd)
+    (client-send fd "GET /hold HTTP/1.1\r\nHost: t\r\n\r\n")
+    (wait-until 3000 #(= 1 (:active (adapter/server-stats server))))
+    [(await-conn-fd! server known) #(a/close! hold)]))
+
+(defn- arrange-parked
+  "An idle keep-alive conn in the threads strategy's parked set, whose owner
+  is the parked set. Letting go wakes its poller, which sees the server
+  stopped and releases what is parked."
+  [server clients _hold]
+  (let [known (conn-fds server)
+        fd    (client-connect (:port server) 3000)]
+    (swap! clients conj fd)
+    (client-send fd "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    (client-recv fd)
+    (let [conn (await-conn-fd! server known)]
+      (wait-until 3000 #(contains? @(:entries (:parked server)) conn))
+      [conn #(@#'ring-chez.adapter/wake-poller! (:parked server))])))
+
+(defn- arrange-handed-back
+  "A parked conn whose client asks again while the one worker is inside
+  /hold: the poller hands it back and waits in the work channel's put, with
+  the conn the parked set's to re-adopt. A stop's drain of the closed channel
+  answers that put, and whoever wins the re-adopt claim owns the conn."
+  [server clients _hold]
+  (let [known (conn-fds server)
+        fd    (client-connect (:port server) 3000)]
+    (swap! clients conj fd)
+    (client-send fd "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    (client-recv fd)
+    (let [conn  (await-conn-fd! server known)
+          entry (fn [] (first (filter #(= conn (:conn %)) @(:conns server))))]
+      (wait-until 3000 #(contains? @(:entries (:parked server)) conn))
+      (let [busy (client-connect (:port server) 3000)]
+        (swap! clients conj busy)
+        (client-send busy "GET /hold HTTP/1.1\r\nHost: t\r\n\r\n")
+        (wait-until 3000 #(= 1 (:active (adapter/server-stats server)))))
+      (client-send fd "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+      (wait-until 3000 #(some-> (entry) :adopt? deref))
+      [conn (fn [])])))
+
+(defn- arrange-unclaimed-threads
+  "A conn the acceptor is still offering to the work channel because the one
+  worker is inside /hold: registered, owned by nobody. Whoever claims it in
+  the stop — a stop pass or the acceptor — becomes its owner."
+  [server clients _hold]
+  (let [busy (client-connect (:port server) 3000)]
+    (swap! clients conj busy)
+    (client-send busy "GET /hold HTTP/1.1\r\nHost: t\r\n\r\n")
+    (wait-until 3000 #(= 1 (:active (adapter/server-stats server))))
+    (let [known (conn-fds server)
+          fd    (client-connect (:port server) 3000)]
+      (swap! clients conj fd)
+      (client-send fd "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+      [(await-conn-fd! server known) (fn [])])))
+
+(defn- arrange-unclaimed-fibers
+  "A conn whose fiber was never spawned, with the sweeper's claim deadline
+  pushed out of the way: registered, owned by nobody until a stop claims it."
+  [server clients _hold]
+  (let [known   (conn-fds server)
+        dropped (promise)]
+    (with-redefs [ring-chez.adapter/sweep-deadline-ms 60000
+                  ring-chez.adapter/fiber-serve (fn [& _] (deliver dropped true))]
+      (let [fd (client-connect (:port server) 3000)]
+        (swap! clients conj fd)
+        (client-send fd "GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+        (deref dropped 3000 nil)))
+    [(await-conn-fd! server known) (fn [])]))
+
+(defn- ownership-interleaving
+  "Hold a stop inside one conn's shutdown — after it took the conn down,
+  before the syscall returned — and have the conn's owner try to release it
+  meanwhile. The number must not be freed until the shutdown returns, and
+  force-stop! must not call the conn out of service before then. Once the
+  shutdown goes on, repeated forces and the held graceful stop finish: the
+  conn and each listen fd are closed exactly once, nothing touches the conn's
+  number after its close, and a new server on the port serves.
+
+  The hold is inside fd-down!'s section, so the held party is always a
+  non-owner; the parked-conn poller's slice is pushed out so that it acts
+  only when woken. arrange! sets the conn up and returns [its server fd, a fn
+  that makes its owner let go]."
+  [label opts arrange!]
+  (let [real-fd-down  @#'ring-chez.adapter/fd-down!
+        real-release  @#'ring-chez.adapter/conn-release!
+        real-shutdown native/c-shutdown
+        real-close    native/c-close
+        real-forget   poller/forget!
+        watched  (atom #{})   ; fds whose syscalls are recorded
+        target   (atom nil)   ; the conn's fd: its shutdown is the one held
+        events   (atom [])    ; [event fd] in the order they happened
+        note!    (fn [ev fd] (when (contains? @watched fd) (swap! events conj [ev fd])))
+        paused   (promise)
+        gate     (promise)
+        hold     (a/chan)
+        label    (str "ownership " label ": ")]
+    (with-redefs [ring-chez.adapter/park-poll-slice-ms 60000
+                  ring-chez.adapter/fd-down!
+                  (fn [state fd before! after!]
+                    (real-fd-down state fd
+                                  (fn []
+                                    (when (and (= fd @target) (not (realized? gate)))
+                                      (note! :paused fd)
+                                      (deliver paused true)
+                                      @gate)
+                                    (when before! (before!)))
+                                  after!))
+                  ring-chez.adapter/conn-release!
+                  (fn [conns entry stats]
+                    (note! :release (:conn entry))
+                    (real-release conns entry stats))
+                  native/c-shutdown (fn [fd how]
+                                      (let [r (real-shutdown fd how)]
+                                        (note! :shutdown fd)
+                                        r))
+                  native/c-close (fn [fd] (note! :close fd) (real-close fd))
+                  poller/forget! (fn [fd] (let [r (real-forget fd)] (note! :forget fd) r))]
+      (let [server  (adapter/run-server (holding-handler hold (promise) (atom false))
+                                        (assoc opts :port 0))
+            port    (:port server)
+            clients (atom [])]
+        (try
+          (let [[conn let-go!] (arrange! server clients hold)
+                listeners (set (:sockets server))
+                of        (fn [fd] (vec (keep (fn [[ev f]] (when (= f fd) ev)) @events)))
+                syscalls  (fn [fd] (filterv #{:paused :shutdown :forget :close} (of fd)))]
+            (reset! watched (conj listeners conn))
+            (reset! target conn)
+            (let [graceful (future (adapter/stop-server server {:drain-timeout-ms 0}) :ended)]
+              (check (str label "a graceful stop is held inside the conn's shutdown") true
+                     (deref paused 3000 false))
+              (let-go!)
+              (check (str label "force while it is held: :incomplete") :incomplete
+                     (adapter/force-stop! server {:timeout-ms 300}))
+              (check (str label "a zero-budget force while it is held: :incomplete") :incomplete
+                     (adapter/force-stop! server {:timeout-ms 0}))
+              (check (str label "the conn's owner tries to release it meanwhile") true
+                     (boolean (wait-until 3000 #(some #{:release} (of conn)))))
+              (Thread/sleep 50)
+              (check (str label "no close while the shutdown runs") [:paused] (syscalls conn))
+              (deliver gate true)
+              (check (str label "force once the shutdown returned: :stopped") :stopped
+                     (adapter/force-stop! server {:timeout-ms 3000}))
+              (check (str label "the held graceful stop resumes and ends") :ended
+                     (deref graceful 5000 :timeout))
+              (wait-until 3000 #(some #{:close} (of conn)))
+              (let [evs (syscalls conn)]
+                (check (str label "the conn is closed once") 1 (count (filter #{:close} evs)))
+                (check (str label "after its shutdown returned") true
+                       (< (or (index-of evs :shutdown) 99) (or (index-of evs :close) -1)))
+                (check (str label "and nothing touches the number after the close") :close (peek evs)))
+              (doseq [l listeners]
+                (check (str label "the listen fd is closed once") [:close] (filterv #{:close} (of l))))
+              (reset! watched #{})
+              (check (str label "a new server on the port serves") true
+                     (serves-on? port (:strategy opts)))))
+          (finally
+            (deliver gate true)
+            (a/close! hold)
+            (doseq [fd @clients] (client-close fd))
+            (adapter/stop-server server)))))))
+
+(defn test-force-stop-waits-for-a-shutdown-in-progress []
+  (ownership-interleaving "threads worker" {:strategy :threads :worker-threads 2} arrange-held)
+  (ownership-interleaving "threads parked" {:strategy :threads :worker-threads 2} arrange-parked)
+  (ownership-interleaving "threads unclaimed" {:strategy :threads :worker-threads 1}
+                          arrange-unclaimed-threads)
+  (ownership-interleaving "threads handed back" {:strategy :threads :worker-threads 1}
+                          arrange-handed-back)
+  (ownership-interleaving "fibers on-fiber" {:strategy :fibers :handler-on-fiber true}
+                          arrange-held)
+  (ownership-interleaving "fibers on-fiber unclaimed" {:strategy :fibers :handler-on-fiber true}
+                          arrange-unclaimed-fibers))
+
+;; The acceptor owns its listen fd's number until it leaves, so an acceptor
+;; held inside accept() holds the stop too. force-stop! must say :incomplete at
+;; its deadline rather than call the port free, and the teardown must finish
+;; once the acceptor can move.
+(defn- force-stop-incomplete-until-the-acceptor-leaves [strategy]
+  (let [real-accept native/c-accept
+        armed   (atom false)
+        entered (promise)
+        gate    (promise)
+        label   (str "force " (name strategy) ", acceptor held: ")]
+    (with-redefs [native/c-accept (fn [fd sa salen]
+                                    (when @armed (deliver entered true) @gate)
+                                    (real-accept fd sa salen))]
+      (let [server (adapter/run-server handler {:port 0 :strategy strategy})
+            port   (:port server)]
+        (try
+          (reset! armed true)
+          (check (str label "the acceptor is held") true (deref entered 3000 false))
+          (let [budget 400
+                t0     (System/nanoTime)
+                r      (adapter/force-stop! server {:timeout-ms budget})
+                ms     (ms-since t0)]
+            (check (str label ":incomplete, not success") :incomplete r)
+            (check (str label "answered at the " budget "ms deadline (" ms "ms)") true
+                   (and (>= ms budget) (< ms (+ budget 250)))))
+          (reset! armed false)
+          (deliver gate true)
+          (check (str label "a later call: :stopped") :stopped
+                 (adapter/force-stop! server {:timeout-ms 3000}))
+          (check (str label "the port binds again") true (serves-on? port strategy))
+          (finally
+            (reset! armed false)
+            (deliver gate true)
+            (adapter/stop-server server)))))))
+
+(defn test-force-stop-incomplete-until-the-acceptor-leaves []
+  (force-stop-incomplete-until-the-acceptor-leaves :threads)
+  (force-stop-incomplete-until-the-acceptor-leaves :fibers))
+
+(defn- rebindable? [port]
+  (try (adapter/stop-server (adapter/run-server handler {:port port})) true
+       (catch Throwable _ false)))
+
+(defn test-force-stop-budget []
+  (let [server   (adapter/run-server handler {:port 0})
+        port     (:port server)
+        refused? (fn [opts]
+                   (try (adapter/force-stop! server opts) false
+                        (catch clojure.lang.ExceptionInfo e
+                          (= :timeout-ms (:key (ex-data e))))))]
+    (try
+      (check "force budget: a negative one is refused" true (refused? {:timeout-ms -1}))
+      (check "force budget: a missing one is refused" true (refused? {}))
+      (check "force budget: a fractional one is refused" true (refused? {:timeout-ms 1.5}))
+      (check "force budget: a refused call stops nothing" 200
+             (:status (http/get (str "http://127.0.0.1:" port "/"))))
+      (let [t0 (System/nanoTime)
+            _  (adapter/force-stop! server {:timeout-ms 0})
+            ms (ms-since t0)]
+        (check (str "force budget: 0 answers without waiting (" ms "ms)") true (< ms 50)))
+      ;; nobody calls again: the teardown that call started finishes by itself
+      (check "force budget: the teardown finishes without another call" true
+             (boolean (wait-until 3000 #(rebindable? port))))
+      (check "force budget: a later call finds it done" :stopped
+             (adapter/force-stop! server {:timeout-ms 0}))
+      (check "force budget: stop-server afterwards returns nil" nil (adapter/stop-server server))
+      (finally (adapter/stop-server server)))))
+
+;; The context must outlive every connection that can still reach SSL_new, and
+;; be freed once however many stops run: here a handler is still inside a
+;; request when the stops finish, and the context goes when its connection does.
+(defn test-force-stop-frees-the-tls-context-once []
+  (doseq [strategy [:threads :fibers]]
+    (let [real-free ring-chez.tls/free-context
+          frees     (atom 0)
+          hold      (a/chan)
+          entered   (promise)
+          label     (str "force tls " (name strategy) ": ")]
+      (with-redefs [ring-chez.tls/free-context (fn [ctx] (swap! frees inc) (real-free ctx))]
+        (let [server (adapter/run-server (holding-handler hold entered (atom false))
+                                         {:port 0 :strategy strategy :tls tls-opts})
+              st     (atom nil)]
+          (try
+            (reset! st (tls-open (:port server)))
+            (tls-write @st "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n")
+            (check (str label "the handler is inside a request") true
+                   (contains? #{true false} (deref entered 3000 :timeout)))
+            (let [g (future (adapter/stop-server server) :ended)]
+              (check (str label ":stopped beside a graceful stop") :stopped
+                     (adapter/force-stop! server {:timeout-ms 3000}))
+              (check (str label "the graceful stop ends") :ended (deref g 5000 :timeout)))
+            (adapter/stop-server server)
+            (check (str label "again :stopped") :stopped (adapter/force-stop! server {:timeout-ms 0}))
+            (check (str label "the context outlives the connection still served") 0 @frees)
+            ;; no stop from here: the release that empties the live set frees it
+            (a/close! hold)
+            (check (str label "the context is freed with the last connection") true
+                   (boolean (wait-until 3000 #(pos? @frees))))
+            (Thread/sleep 100)
+            (check (str label "once") 1 @frees)
+            (finally
+              (a/close! hold)
+              (some-> @st tls-close)
+              (adapter/stop-server server))))))))
+
 ;; --- Round 6: operability ---------------------------------------------------------
 
 (defn- echo-body-handler [req]
@@ -6201,6 +6646,16 @@
   (run-test "test-serves-only-own-conns-threads" test-serves-only-own-conns-threads)
   (run-test "test-stop-leaves-nothing-behind-fibers" test-stop-leaves-nothing-behind-fibers)
   (run-test "test-stop-leaves-nothing-behind-threads" test-stop-leaves-nothing-behind-threads)
+
+  ;; --- force-stop! ---
+  (run-test "test-force-stop-past-a-held-graceful-stop" test-force-stop-past-a-held-graceful-stop)
+  (run-test "test-force-stop-after-a-graceful-stop-threw" test-force-stop-after-a-graceful-stop-threw)
+  (run-test "test-force-stop-waits-for-a-shutdown-in-progress"
+            test-force-stop-waits-for-a-shutdown-in-progress)
+  (run-test "test-force-stop-incomplete-until-the-acceptor-leaves"
+            test-force-stop-incomplete-until-the-acceptor-leaves)
+  (run-test "test-force-stop-budget" test-force-stop-budget)
+  (run-test "test-force-stop-frees-the-tls-context-once" test-force-stop-frees-the-tls-context-once)
 
   ;; --- Round 6: operability ---
   (run-test "test-graceful-drain" test-graceful-drain)
