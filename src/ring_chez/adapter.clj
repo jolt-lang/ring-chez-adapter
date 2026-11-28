@@ -142,10 +142,14 @@
   "Free fd's number as its owner, once. Waits while a non-owner is :downing,
   runs down! (the owner's own shutdown) when nobody has shut it down yet, then
   close!. A second owner-side call — the parked set and a stop can both reach
-  a re-adopted conn — finds the release begun and does nothing. A throw before
-  the close puts the state back, so the release can still be made; a throw
-  from close! leaves :failed, because the number may already be gone. True
-  when this call closed it.
+  a re-adopted conn — finds the release begun and does nothing. True when
+  this call closed it.
+
+  The owner's own shutdown is best-effort: the close that follows ends the
+  socket whether it worked or not, and an owner that gave up on a failed
+  shutdown would strand the number — it holds the claim, so nobody else may
+  close it. Only the close is decisive: a throw from close! leaves :failed,
+  because the number's fate is unknown, and is rethrown.
 
   The wait is a 1ms sleep per round, which parks a fiber rather than holding
   its carrier. A non-owner's section is a few syscalls long, so the first
@@ -159,7 +163,7 @@
         (or (identical? s :open) (identical? s :down))
         (if (cas! state s (if (identical? s :open) :releasing :closing))
           (do (when (identical? s :open)
-                (try (down!) (catch Throwable t (reset! state :open) (throw t)))
+                (try (down!) (catch Throwable _ nil))
                 (reset! state :closing))
               (try (close!)
                    (reset! state :released)
@@ -214,6 +218,17 @@
     (try (listener-release! l)
          (catch Throwable t (fault! :stop t)))))
 
+(defn- close-stray!
+  "Close a conn the acceptor took after the server stopped, which nobody else
+  will ever know about. Checked: after a failed close the socket may still be
+  open, so the failure is counted in the stop's :strays — which keeps
+  stopped? false — and reported."
+  [stop conn fault!]
+  (try (close-fd! conn)
+       (catch Throwable t
+         (swap! (:strays stop) inc)
+         (fault! :stop t))))
+
 (defn- serve-loop
   "Accept forever, handing each connection and its peer address to serve!.
   accept() fills the sockaddr, which is where :remote-addr comes from — it
@@ -252,7 +267,7 @@
             ;; close it here or it leaks. This is only an early-out — the
             ;; check that actually closes the race is inside serve!, which
             ;; registers the conn BEFORE reading running? (see run-server).
-            (not @running?) (when-not (neg? conn) (native/c-close conn))
+            (not @running?) (when-not (neg? conn) (close-stray! stop conn fault!))
             ;; a failing accept that is retried immediately burns a core:
             ;; EMFILE persists until an fd is released, and nothing here
             ;; releases one. Back off, capped, and reset on the next success.
@@ -1414,14 +1429,15 @@
       (when (and (not (:tls? entry))
                  (pos? (bit-and (max 0 (native/poll-one conn native/pollout 0))
                            native/pollout)))
-        (native/set-blocking! conn false)
-        (http/send-all
-              conn (.getBytes (str "HTTP/1.1 503 Service Unavailable\r\n"
-                                   "Content-Type: text/plain\r\n"
-                                   "Connection: close\r\n"
-                                   "Content-Length: 19\r\n\r\n"
-                                   "Service Unavailable")
-                              "UTF-8"))))
+        ;; a mode change that failed leaves a socket that may block: no send
+        (when-not (neg? (first (native/set-blocking! conn false)))
+          (http/send-all
+                conn (.getBytes (str "HTTP/1.1 503 Service Unavailable\r\n"
+                                     "Content-Type: text/plain\r\n"
+                                     "Connection: close\r\n"
+                                     "Content-Length: 19\r\n\r\n"
+                                     "Service Unavailable")
+                                "UTF-8")))))
     (catch Throwable _ nil)))
 
 (defn- start-sweeper!
@@ -1785,6 +1801,8 @@
                 :listeners  (mapv (fn [fd] {:fd fd :state (atom :open) :exited? (atom false)})
                                   fds)
                 :tls        (atom (when tls-ctx :held))
+                ;; conns accepted after the stop whose close failed (close-stray!)
+                :strays     (atom 0)
                 :fault!     fault!}]
       (if (= :fibers strategy)
         (let [conns (atom #{})   ; live conn entries; sweeper + stop sweep them
@@ -2122,18 +2140,20 @@
          (try (fault! :stop t) (catch Throwable _ nil)))))
 
 (defn- await-down!
-  "conn-down! for a stop pass, which must not pass over a conn that it found
-  another caller shutting down: wait for that section to return, or, if it
-  threw and put the conn back to :open, shut it down here. The section is a
-  shutdown, a forget! and a non-blocking 503 (answer-unclaimed!), so the wait
-  is short. It is never on force-stop!'s caller, whose pass runs on its own
-  thread."
+  "conn-down! for a stop pass, which must not pass over a conn it found still
+  in service: wait while another caller is inside its shutdown (:downing) or
+  an owner inside its release (:releasing), and if a section threw and put
+  the conn back to :open, shut it down here — a throw from that reaches the
+  pass's fault list. The sections are a shutdown, a forget! and a
+  non-blocking 503 (answer-unclaimed!), so the wait is short. It is never on
+  force-stop!'s caller, whose pass runs on its own thread."
   [entry]
   (loop []
     (conn-down! entry)
-    (when (identical? :downing @(:fd entry))
-      (Thread/sleep 1)
-      (recur))))
+    (let [s @(:fd entry)]
+      (when (or (identical? s :downing) (identical? s :releasing) (identical? s :open))
+        (when-not (identical? s :open) (Thread/sleep 1))
+        (recur)))))
 
 (defn- teardown-pass!
   "One pass over everything a stop ends: admission (the sweeper, the work
@@ -2192,24 +2212,56 @@
     (step! #(free-tls! server))
     @caught))
 
+(defn- conn-out-of-service? [entry]
+  (contains? out-of-service @(:fd entry)))
+
 (defn- stopped?
   "True once nothing of the server is left in service: every listen fd is
   released, so its port can be bound again without :reuse-port and its
-  acceptor has left, so no accept can still race in; and every connection the
-  acceptors registered is shut down. A connection's owner may still be
-  unwinding — a handler that never returns keeps its fd — but the socket no
-  longer reaches the peer. Read off the fd states, which only the code that
-  made the syscall sets, after it returns — never off a flag that a caller
-  raised first."
+  acceptor has left, so no accept can still race in; no conn the acceptors
+  took after the stop failed to close (:strays); and every connection they
+  registered is shut down. A connection's owner may still be unwinding — a
+  handler that never returns keeps its fd — but the socket no longer reaches
+  the peer. Read off the fd states, which only the code that made the syscall
+  sets, after it returns — never off a flag that a caller raised first.
+
+  With a deadline (System/nanoTime), a scan of the live set that reaches it
+  stops and answers false: a large set cannot hold force-stop!'s caller past
+  its budget."
+  ([server] (stopped? server nil))
+  ([server deadline]
+   (let [{:keys [listeners strays]} (:stop server)]
+     (and (every? #(identical? :released @(:state %)) listeners)
+          (zero? @strays)
+          (reduce (fn [_ e]
+                    (if (and (or (nil? deadline) (< (System/nanoTime) deadline))
+                             (conn-out-of-service? e))
+                      true
+                      (reduced false)))
+                  true
+                  @(:conns server))))))
+
+(defn- teardown-failure
+  "An ex-info naming what a stop could not finish because a syscall failed —
+  a listen fd whose close failed (:failed), a conn taken after the stop whose
+  close failed (:strays) — or nil. Each failure was already reported as a
+  :stop fault where it happened, on whichever thread met it; this is how a
+  stop-server caller hears of one it did not meet itself."
   [server]
-  (and (every? #(identical? :released @(:state %)) (get-in server [:stop :listeners]))
-       (every? #(contains? out-of-service @(:fd %)) @(:conns server))))
+  (let [{:keys [listeners strays]} (:stop server)
+        failed (filterv #(identical? :failed @(:state %)) listeners)]
+    (when (or (seq failed) (pos? @strays))
+      (ex-info "stop-server: a socket could not be closed"
+               {:type :ring-chez/teardown
+                :listen-fds (mapv :fd failed)
+                :strays @strays}))))
 
 (defn stop-server
   "Stop the server: stop accepting, wait for in-flight requests to finish,
   then take every connection out of service and close the listen sockets.
   Returns nil, or throws the first fault the teardown met after carrying on
-  past it.
+  past it — or, for a failure another thread met (a listen fd whose close
+  failed, a stray conn), a :ring-chez/teardown ex-info (teardown-failure).
 
   The drain is Igropyr's http-shutdown!: stop accepting, then let whatever is
   already running answer, rather than cutting a response off mid-write. It is
@@ -2297,7 +2349,7 @@
                     (< (mono-ms) deadline))
            (Thread/sleep 1)
            (recur))))
-     (when-let [t (first @caught)] (throw t))
+     (when-let [t (or (first @caught) (teardown-failure server))] (throw t))
      nil)))
 
 (defn force-stop!
@@ -2345,11 +2397,13 @@
      (reset! (get-in server [:stop :force?]) true)
      (request-teardown! server)
      (async/thread (teardown-pass! server))
-     ;; :stopped only for a check that ends inside the budget: a completion
-     ;; that lands after the deadline, before the next look, is still too
-     ;; late. A zero budget gets its one check.
+     ;; :stopped only for a check that ends inside the budget, and no check
+     ;; runs past it: one that wakes too late does not scan, and a scan that
+     ;; reaches the deadline stops there. A zero budget gets one whole check.
      (loop []
-       (let [done? (stopped? server)
+       (let [done? (if (zero? timeout-ms)
+                     (stopped? server)
+                     (and (< (System/nanoTime) deadline) (stopped? server deadline)))
              left  (- deadline (System/nanoTime))]
          (cond
            (and done? (or (pos? left) (zero? timeout-ms))) :stopped

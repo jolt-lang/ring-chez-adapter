@@ -60,10 +60,14 @@ an acceptor may still call `accept()` on the number.
   its carrier.
 - The syscalls are checked. Jolt's socket bindings answer `[result error]`
   rather than throw, so an unchecked failure passed for a socket taken down.
-  A failed shutdown is thrown, which puts the state back; a failed close
+  A non-owner's failed shutdown is thrown, which puts the state back to
+  `:open` for a later stop to retry. The owner's own shutdown before its close
+  is best-effort: the close ends the socket either way, and an owner that gave
+  up would strand the number, since nobody else may close it. A failed close
   leaves `:failed`, which a listen fd does not count as released. ENOTCONN
   from shutdown (a peer that reset, a listener on macOS or Windows) is not a
-  failure: nothing is left to end.
+  failure: nothing is left to end. A conn the acceptor takes after the stop
+  and then fails to close is counted in the stop's `:strays`.
 
 Connections (`:fd` on the entry, replacing `:down?` and `:released?`) and
 listen fds use the same two functions.
@@ -112,8 +116,10 @@ connection is released.
 Unchanged arities, drain and return value. Its drain also ends when
 `force-stop!` is called. After the drain it runs a pass — which returns only
 once every conn it found is shut down, one that another stop was in the
-middle of shutting included — waits for the poller and the acceptors as
-before, and throws the first fault the pass met.
+middle of shutting included — and waits for the poller and the acceptors as
+before. It throws the first fault the pass met, or, when another thread met
+it, a `:ring-chez/teardown` ex-info for a listen fd left `:failed` or a stray
+conn that could not be closed.
 
 ### `force-stop!`
 
@@ -125,13 +131,14 @@ that made the syscall sets after the syscall returns:
 
 - every listen fd is `:released`, so its port can be bound again and its
   acceptor has left;
+- no stray conn failed to close;
 - every registered conn is `:down`, `:closing`, `:released` or `:failed`.
 
 An owner may still be unwinding; its socket no longer reaches the peer.
-`:stopped` needs a check that ends inside the budget: a completion that lands
-after the deadline, before the caller's next look, answers `:incomplete`. `0`
-starts the teardown and answers after its one check. `:incomplete` cancels
-nothing.
+`:stopped` needs a check that ends inside the budget, and no check runs past
+it: a look that wakes after the deadline does not scan, and a scan of the
+live set that reaches the deadline stops there. `0` starts the teardown and
+answers after its one whole check. `:incomplete` cancels nothing.
 
 ## Alternatives
 

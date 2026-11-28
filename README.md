@@ -262,7 +262,9 @@ rather than cutting a response off mid-write, bounded by `:drain-timeout-ms`
 (default 5000) so a handler that never returns cannot stop it returning either.
 After the drain every live connection is shut down, on both strategies — once
 it returns, nothing is served, including on keep-alive connections opened
-before the stop.
+before the stop. A socket it could not close (a close that failed) makes it
+throw an ex-info of `:type :ring-chez/teardown` rather than return as if it
+had.
 
 `force-stop!` is the stop that cannot wait: a handler that never returns, or a
 `stop-server` that threw or is still waiting. It skips the drain, including one
