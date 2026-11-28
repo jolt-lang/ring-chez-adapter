@@ -254,14 +254,47 @@ that connection rather than writing garbage into the stream.
 
 (adapter/stop-server server)                       ; drains, then closes
 (adapter/stop-server server {:drain-timeout-ms 0}) ; closes immediately
+(adapter/force-stop! server {:timeout-ms 2000})    ; now, bounded: :stopped or :incomplete
 ```
 
 `stop-server` stops accepting, then waits for in-flight requests to finish
 rather than cutting a response off mid-write, bounded by `:drain-timeout-ms`
 (default 5000) so a handler that never returns cannot stop it returning either.
-After the drain every live connection is closed, on both strategies — once it
-returns, nothing is served, including on keep-alive connections opened before
-the stop.
+After the drain every live connection is shut down, on both strategies — once
+it returns, nothing is served, including on keep-alive connections opened
+before the stop.
+
+`force-stop!` is the stop that cannot wait: a handler that never returns, or a
+`stop-server` that threw or is still waiting. It skips the drain, including one
+a `stop-server` call is already in (that call then ends as it would have), and
+answers `:stopped` once nothing of the server is in service: every listen
+socket is closed, so the port can be bound again without `:reuse-port`; every
+acceptor has left, so no accept can still race in; and every connection is
+shut down. `:timeout-ms` is a nonnegative integer, default 5000: one budget on
+the monotonic clock for the whole call, and `0` starts the teardown and answers
+without waiting. When the budget runs out first the answer is `:incomplete`,
+and nothing is cancelled: the teardown finishes as soon as whatever held it can
+move on, and a later call answers `:stopped`. The teardown runs on its own
+thread, so neither a `stop-server` caller, a handler, a blocked handoff nor a
+lock can hold the call past its budget. A fault in the teardown does not throw;
+it is counted in `:faults` as kind `:stop`, and a socket it leaves uncertain
+keeps the answer `:incomplete`.
+
+A handler that is running is neither interrupted nor waited for. Its
+connection is shut down, so it cannot reach its client again, but it is not
+closed under the handler. The two are different steps: shutting a socket down
+ends it for the peer and for whoever holds it, and keeps its fd *number*
+allocated; closing it frees the number, which the kernel then hands to the next
+socket opened anywhere in the process. Only a connection's owner — the worker
+or fiber serving it, or the stop for one nobody claimed — closes it, when it is
+done with it, and an owner waits for a shutdown that another caller has begun
+to return first (RFC-0018). So `:connections` can stay above zero after
+`:stopped` while owners unwind, and a handler that never returns keeps its fd.
+
+Every stop of one server, graceful or forced, shares one teardown: a stop that
+runs beside or after another carries on what the other began and repeats none
+of it, so nothing — a connection, a listen socket, the TLS context — is closed
+or freed twice.
 
 `:faults` counts the server's OWN failures — something thrown in the accept
 loop, in a worker's take/claim/release, or in a fiber's teardown, where no
