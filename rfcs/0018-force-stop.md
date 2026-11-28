@@ -44,7 +44,7 @@ an acceptor may still call `accept()` on the number.
 ```
 :open -> :downing -> :down -> :closing -> :released
 :open -> :releasing -> :closing -> :released        (the owner shuts it itself)
-                                  \-> :failed        (the close threw)
+                                  \-> :failed        (the close failed)
 ```
 
 - `fd-down!` (anyone who is not the owner) acts only from `:open`, and runs
@@ -54,8 +54,16 @@ an acceptor may still call `accept()` on the number.
   down itself when nobody has, and closes it once. A second owner-side call
   (the parked set and a stop can both reach a re-adopted conn) does nothing.
 - The section never spans a handler, a drain or a send that can block. The
-  wait is a 1 ms sleep per round, which parks a fiber rather than holding its
-  carrier.
+  503 is sent with the socket non-blocking: a zero-timeout POLLOUT reserves no
+  room, and an owner that resumes after the poll can fill the buffer first.
+  The wait is a 1 ms sleep per round, which parks a fiber rather than holding
+  its carrier.
+- The syscalls are checked. Jolt's socket bindings answer `[result error]`
+  rather than throw, so an unchecked failure passed for a socket taken down.
+  A failed shutdown is thrown, which puts the state back; a failed close
+  leaves `:failed`, which a listen fd does not count as released. ENOTCONN
+  from shutdown (a peer that reset, a listener on macOS or Windows) is not a
+  failure: nothing is left to end.
 
 Connections (`:fd` on the entry, replacing `:down?` and `:released?`) and
 listen fds use the same two functions.
@@ -74,8 +82,12 @@ The fibers acceptor registers a conn, then calls `poller/nonblock!` on it,
 then spawns its fiber. A stop releases every registered conn that nobody
 owns, so without a claim it could free the number between the register and
 the `fcntl`. The acceptor now claims the conn for that syscall and gives the
-claim back before the spawn; the fiber, or a stop that comes first, claims it
-again. The sweeper's unclaimed arm sees the same unowned conn as before.
+claim back before the spawn, then reads `running?` again, the opposite order
+to a stop's: a stop that came while the claim was held passed the conn over,
+so the acceptor releases it rather than hand it to a spawn that may never run
+once the sweeper has stopped; a stop that comes later finds it unowned and
+claims it, if the fiber has not. The sweeper's unclaimed arm sees the same
+unowned conn as before.
 
 ### One teardown
 
@@ -86,7 +98,9 @@ across `close!`, so with every worker busy the acceptor would never leave its
 `>!!`); shut every listen fd and every conn down; release the conns nobody
 claimed; wake the parked-conn poller; release the listen fds whose acceptor
 has left; free the TLS context. Passes may overlap and repeat. A throw in a
-step is reported as a `:stop` fault and the pass goes on.
+step is reported as a `:stop` fault and the pass goes on. Last, the pass waits
+out any conn that another caller was still shutting down when the sweep
+passed it (`await-down!`), so no pass ends with a conn it saw in service.
 
 The TLS context is freed once, and only when the server is stopped and its
 live set is empty: a conn claimed but not yet in its handshake still calls
@@ -96,8 +110,10 @@ connection is released.
 ### `stop-server`
 
 Unchanged arities, drain and return value. Its drain also ends when
-`force-stop!` is called. After the drain it runs a pass, waits for the poller
-and the acceptors as before, and throws the first fault the pass met.
+`force-stop!` is called. After the drain it runs a pass — which returns only
+once every conn it found is shut down, one that another stop was in the
+middle of shutting included — waits for the poller and the acceptors as
+before, and throws the first fault the pass met.
 
 ### `force-stop!`
 
@@ -111,8 +127,11 @@ that made the syscall sets after the syscall returns:
   acceptor has left;
 - every registered conn is `:down`, `:closing`, `:released` or `:failed`.
 
-An owner may still be unwinding; its socket no longer reaches the peer. `0`
-starts the teardown and answers at once. `:incomplete` cancels nothing.
+An owner may still be unwinding; its socket no longer reaches the peer.
+`:stopped` needs a check that ends inside the budget: a completion that lands
+after the deadline, before the caller's next look, answers `:incomplete`. `0`
+starts the teardown and answers after its one check. `:incomplete` cancels
+nothing.
 
 ## Alternatives
 
@@ -154,3 +173,11 @@ starts the teardown and answers at once. `:incomplete` cancels nothing.
   once and the teardown it started finishes without another call.
 - TLS, both strategies: a graceful stop and `force-stop!` together, then
   both again, free the context once.
+- A shutdown or a listener close that answers an error: `:incomplete` and a
+  `:stop` fault, then `:stopped` once the syscall works again.
+- A completion seen only after the deadline answers `:incomplete`.
+- `stop-server` beside a force whose shutdown of a served conn is held does
+  not return until that shutdown has.
+- The fibers acceptor held in `nonblock!` while a stop passes its conn over
+  releases the conn itself and spawns no fiber.
+- The 503 over a full send buffer that poll called writable returns at once.

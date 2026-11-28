@@ -99,17 +99,40 @@
   "The fd states in which the socket is known to be shut down."
   #{:down :closing :released :failed})
 
+(defn- teardown-fault [syscall fd e]
+  (ex-info (str syscall " failed: " (native/error-message e))
+           {:type :ring-chez/teardown :syscall syscall :fd fd :errno e}))
+
+(defn- shutdown-fd!
+  "shutdown(SHUT_RDWR), checked. The bindings answer [result error] instead of
+  throwing, so an unchecked failure would pass for a socket taken down.
+  ENOTCONN is not a failure here: the socket is already not connected — a
+  peer that reset, or a listener on macOS and Windows — and nothing is left
+  to end."
+  [fd]
+  (let [[rc e] (native/c-shutdown fd native/shut-rdwr)]
+    (when (and (neg? rc) (not= e native/enotconn))
+      (throw (teardown-fault "shutdown" fd e)))))
+
+(defn- close-fd!
+  "close(2), checked: after a failure the number's fate is unknown, which
+  fd-release! records as :failed rather than :released."
+  [fd]
+  (let [[rc e] (native/c-close fd)]
+    (when (neg? rc) (throw (teardown-fault "close" fd e)))))
+
 (defn- fd-down!
   "Shut fd down as a non-owner, once, without freeing its number. Only from
   :open, and inside :downing, so the owner cannot close the number under the
   syscalls. before! (an answer the peer should get first) and after! (the
-  poller forget!) run inside the same section. A throw puts the state back to
-  :open, since the socket is not known to be down, and is rethrown for the
-  caller to report; a later stop can try again. True when this call did it."
+  poller forget!) run inside the same section. A throw — a failed shutdown
+  included — puts the state back to :open, since the socket is not known to
+  be down, and is rethrown for the caller to report; a later stop can try
+  again. True when this call did it."
   [state fd before! after!]
   (when (cas! state :open :downing)
     (try (when before! (before!))
-         (native/c-shutdown fd native/shut-rdwr)
+         (shutdown-fd! fd)
          (when after! (after!))
          (catch Throwable t (reset! state :open) (throw t)))
     (reset! state :down)
@@ -177,8 +200,8 @@
   [l]
   (when @(:exited? l)
     (fd-release! (:state l)
-                 #(native/c-shutdown (:fd l) native/shut-rdwr)
-                 #(native/c-close (:fd l)))))
+                 #(shutdown-fd! (:fd l))
+                 #(close-fd! (:fd l)))))
 
 (defn- acceptor-exited!
   "The acceptor's last act: it marks itself gone, THEN reads whether a stop
@@ -1117,11 +1140,11 @@
   (let [conn (:conn entry)]
     (when (fd-release! (:fd entry)
                        (fn []
-                         (native/c-shutdown conn native/shut-rdwr)
+                         (shutdown-fd! conn)
                          (conn-forget! entry))
                        (fn []
                          (conn-forget! entry)
-                         (native/c-close conn)))
+                         (close-fd! conn)))
       (swap! (:open stats) dec)
       (swap! conns disj entry))))
 
@@ -1372,12 +1395,18 @@
   served, and an answered close lets it fail fast and retry instead of
   sitting out its own timeout against a server answering everyone else.
 
-  Bounded by a zero-timeout poll because the sweeper is one thread serving
-  every deadline on the server: it may neither park a fiber nor block on a
-  busy peer — not even for 100ms, or a burst of answered drops would delay
-  every other reap behind it. A conn that cannot take these ~130 bytes right
-  now is answered by the close that follows immediately after. Failure is
-  fine: the answer is a courtesy, the release is the guarantee."
+  Never a send that can block, because the claimed-silent arm sends from
+  inside fd-down!'s section, where an owner releasing the conn waits for it,
+  and because the sweeper is one thread serving every deadline on the
+  server: it may neither park a fiber nor wait on a busy peer — not even for
+  100ms, or a burst of answered drops would delay every other reap behind
+  it. A zero-timeout poll alone does not bound it: POLLOUT reserves no room,
+  and an owner that resumes after the poll can fill the buffer first. So the
+  socket is made non-blocking for the send, and a conn that cannot take these
+  ~130 bytes right now is answered by the close or shutdown that follows
+  immediately after. Nothing restores blocking mode: a shut-down socket
+  answers EOF and EPIPE in either mode. Failure is fine: the answer is a
+  courtesy, the release is the guarantee."
   [entry]
   (try
     (let [conn (:conn entry)]
@@ -1385,6 +1414,7 @@
       (when (and (not (:tls? entry))
                  (pos? (bit-and (max 0 (native/poll-one conn native/pollout 0))
                            native/pollout)))
+        (native/set-blocking! conn false)
         (http/send-all
               conn (.getBytes (str "HTTP/1.1 503 Service Unavailable\r\n"
                                    "Content-Type: text/plain\r\n"
@@ -1815,18 +1845,28 @@
                                                             (do (fault! :spawn t)
                                                                 (conn-release! conns entry stats))
                                                             (do (reset! (:owned? entry) false)
-                                                                ;; the spawn, not the session: a throw
-                                                                ;; here means the go block never ran,
-                                                                ;; so this conn is still unclaimed and
-                                                                ;; releasing it is ours to do. A fault
-                                                                ;; inside the session is the fiber's
-                                                                ;; (see fiber-serve).
-                                                                (try (fiber-serve (assoc base-info :remote-addr peer)
-                                                                                  cfg entry conns)
-                                                                     (catch Throwable t
-                                                                       (fault! :spawn t)
-                                                                       (when (claim-close! entry)
-                                                                         (conn-release! conns entry stats))))))
+                                                                ;; given back, THEN running? read again,
+                                                                ;; the opposite order to a stop: a stop
+                                                                ;; that came while the claim was held
+                                                                ;; has passed this conn over, so it is
+                                                                ;; released here; one that comes after
+                                                                ;; the read finds it unowned and claims
+                                                                ;; it itself, if the fiber has not.
+                                                                (if @running?
+                                                                  ;; the spawn, not the session: a throw
+                                                                  ;; here means the go block never ran,
+                                                                  ;; so this conn is still unclaimed and
+                                                                  ;; releasing it is ours to do. A fault
+                                                                  ;; inside the session is the fiber's
+                                                                  ;; (see fiber-serve).
+                                                                  (try (fiber-serve (assoc base-info :remote-addr peer)
+                                                                                    cfg entry conns)
+                                                                       (catch Throwable t
+                                                                         (fault! :spawn t)
+                                                                         (when (claim-close! entry)
+                                                                           (conn-release! conns entry stats))))
+                                                                  (when (claim-close! entry)
+                                                                    (conn-release! conns entry stats)))))
 
                                                           :else nil)))
                                                     fault!)))
@@ -2081,14 +2121,30 @@
          (swap! caught conj t)
          (try (fault! :stop t) (catch Throwable _ nil)))))
 
+(defn- await-down!
+  "conn-down! for a stop pass, which must not pass over a conn that it found
+  another caller shutting down: wait for that section to return, or, if it
+  threw and put the conn back to :open, shut it down here. The section is a
+  shutdown, a forget! and a non-blocking 503 (answer-unclaimed!), so the wait
+  is short. It is never on force-stop!'s caller, whose pass runs on its own
+  thread."
+  [entry]
+  (loop []
+    (conn-down! entry)
+    (when (identical? :downing @(:fd entry))
+      (Thread/sleep 1)
+      (recur))))
+
 (defn- teardown-pass!
   "One pass over everything a stop ends: admission (the sweeper, the work
   channel, the listen fds), every live connection, the conns nobody claimed,
   the parked-conn poller, the listen fds whose acceptor has left, and the TLS
   context. Each step is once-only per resource (fd-down!, claim-close!,
   fd-release!, cas!), so passes may overlap and repeat. A step that another
-  pass is inside is skipped here, not waited for, except where this pass owns
-  a conn whose shutdown another caller has begun (fd-release!). Returns the
+  pass is inside is left to it, with two waits: a conn that another caller is
+  shutting down, whose section the pass waits out (await-down!), so a pass
+  never finishes with a conn it saw still in service; and a conn this pass
+  owns, whose release waits for such a section (fd-release!). Returns the
   throwables it caught, each already reported (run-step!)."
   [server]
   (let [{:keys [listeners fault!]} (:stop server)
@@ -2129,6 +2185,10 @@
     ;; an acceptor that left before teardown was asked for did not free its
     ;; listen fd; one that leaves after it frees its own
     (doseq [l listeners] (step! #(listener-release! l)))
+    ;; last, so that nothing above waits behind it: a conn another caller was
+    ;; still shutting down when the sweep passed it is out of service before
+    ;; this pass ends
+    (doseq [e @conns] (step! #(await-down! e)))
     (step! #(free-tls! server))
     @caught))
 
@@ -2199,7 +2259,9 @@
 
   Every stop of a server, this or force-stop!, shares one teardown: a stop
   that runs beside or after another carries on what the other began and
-  repeats none of it, so stopping twice closes nothing twice."
+  repeats none of it, so stopping twice closes nothing twice. A conn that
+  another stop is in the middle of shutting down is waited for (await-down!):
+  this returns only once every conn it found is out of service."
   ([server] (stop-server server nil))
   ([server {:keys [drain-timeout-ms] :or {drain-timeout-ms 5000}}]
    ;; stop accepting first, so the drain below is over a set that only shrinks
@@ -2283,9 +2345,13 @@
      (reset! (get-in server [:stop :force?]) true)
      (request-teardown! server)
      (async/thread (teardown-pass! server))
+     ;; :stopped only for a check that ends inside the budget: a completion
+     ;; that lands after the deadline, before the next look, is still too
+     ;; late. A zero budget gets its one check.
      (loop []
-       (let [left (- deadline (System/nanoTime))]
+       (let [done? (stopped? server)
+             left  (- deadline (System/nanoTime))]
          (cond
-           (stopped? server) :stopped
+           (and done? (or (pos? left) (zero? timeout-ms))) :stopped
            (not (pos? left)) :incomplete
            :else (do (Thread/sleep (min 5 (inc (quot left 1000000)))) (recur))))))))
