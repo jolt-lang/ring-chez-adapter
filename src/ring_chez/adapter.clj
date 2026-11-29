@@ -82,13 +82,16 @@
 ;; socket's. So the whole transition is one state, and an owner's close waits
 ;; out a shutdown that another caller has begun:
 ;;
-;;   :open       nobody has ended it
-;;   :downing    a non-owner is inside its shutdown section right now
-;;   :down       shut down; the number is still allocated
-;;   :releasing  the owner is inside its own shutdown
-;;   :closing    shut down; the owner is inside close
-;;   :released   the owner's close ran; nobody touches the number again
-;;   :failed     the owner's close threw; nobody touches the number again
+;;   :open            nobody has ended it
+;;   :downing         a non-owner is inside its shutdown section right now
+;;   :down            shut down; the number is still allocated
+;;   :releasing       the owner is inside its own shutdown
+;;   :closing         shut down; the owner is inside close
+;;   :closing-unshut  the owner's shutdown failed; it is inside close
+;;   :released        the owner's close ran; nobody touches the number again
+;;   :failed          the owner's close threw; nobody touches the number again
+;;   :failed-unshut   both the owner's shutdown and its close threw: the
+;;                    socket may still be open
 ;;
 ;; A non-owner acts only from :open, so it never starts once the owner has.
 ;; The owner waits only while a non-owner's section runs — a shutdown, a
@@ -148,8 +151,11 @@
   The owner's own shutdown is best-effort: the close that follows ends the
   socket whether it worked or not, and an owner that gave up on a failed
   shutdown would strand the number — it holds the claim, so nobody else may
-  close it. Only the close is decisive: a throw from close! leaves :failed,
-  because the number's fate is unknown, and is rethrown.
+  close it. But a failed one is not out of service until the close succeeds
+  (:closing-unshut), and when the close fails too the socket may still be
+  open (:failed-unshut). Only the close is decisive: a throw from close!
+  leaves :failed or :failed-unshut, because the number's fate is unknown, and
+  is rethrown.
 
   The wait is a 1ms sleep per round, which parks a fiber rather than holding
   its carrier. A non-owner's section is a few syscalls long, so the first
@@ -163,12 +169,13 @@
         (or (identical? s :open) (identical? s :down))
         (if (cas! state s (if (identical? s :open) :releasing :closing))
           (do (when (identical? s :open)
-                (try (down!) (catch Throwable _ nil))
-                (reset! state :closing))
+                (reset! state (try (down!) :closing (catch Throwable _ :closing-unshut))))
               (try (close!)
                    (reset! state :released)
                    true
-                   (catch Throwable t (reset! state :failed) (throw t))))
+                   (catch Throwable t
+                     (reset! state (if (identical? @state :closing-unshut) :failed-unshut :failed))
+                     (throw t))))
           (recur))
 
         :else false))))
@@ -219,8 +226,9 @@
          (catch Throwable t (fault! :stop t)))))
 
 (defn- close-stray!
-  "Close a conn the acceptor took after the server stopped, which nobody else
-  will ever know about. Checked: after a failed close the socket may still be
+  "Close a conn the acceptor will not hand on — one taken after the server
+  stopped, or one whose peer address cannot be read — which nobody else will
+  ever know about. Checked: after a failed close the socket may still be
   open, so the failure is counted in the stop's :strays — which keeps
   stopped? false — and reported."
   [stop conn fault!]
@@ -298,7 +306,8 @@
                   peer (try (socket/peer-ip sa)
                             (catch Throwable t (fault! :peer-addr t) nil))]
               (if (nil? peer)
-                (do (native/c-shutdown conn native/shut-rdwr) (native/c-close conn))
+                (do (try (shutdown-fd! conn) (catch Throwable _ nil))
+                    (close-stray! stop conn fault!))
                 (try (serve! conn peer)
                      (catch Throwable t (fault! :accept t))))
               (recur 0)))))
@@ -2142,16 +2151,18 @@
 (defn- await-down!
   "conn-down! for a stop pass, which must not pass over a conn it found still
   in service: wait while another caller is inside its shutdown (:downing) or
-  an owner inside its release (:releasing), and if a section threw and put
-  the conn back to :open, shut it down here — a throw from that reaches the
-  pass's fault list. The sections are a shutdown, a forget! and a
-  non-blocking 503 (answer-unclaimed!), so the wait is short. It is never on
-  force-stop!'s caller, whose pass runs on its own thread."
+  an owner inside its release (:releasing, or :closing-unshut after a failed
+  shutdown), and if a section threw and put the conn back to :open, shut it
+  down here — a throw from that reaches the pass's fault list. The sections
+  are a shutdown, a forget!, a close and a non-blocking 503
+  (answer-unclaimed!), so the wait is short. It is never on force-stop!'s
+  caller, whose pass runs on its own thread."
   [entry]
   (loop []
     (conn-down! entry)
     (let [s @(:fd entry)]
-      (when (or (identical? s :downing) (identical? s :releasing) (identical? s :open))
+      (when (or (identical? s :downing) (identical? s :releasing)
+                (identical? s :closing-unshut) (identical? s :open))
         (when-not (identical? s :open) (Thread/sleep 1))
         (recur)))))
 
@@ -2243,25 +2254,31 @@
 
 (defn- teardown-failure
   "An ex-info naming what a stop could not finish because a syscall failed —
-  a listen fd whose close failed (:failed), a conn taken after the stop whose
-  close failed (:strays) — or nil. Each failure was already reported as a
-  :stop fault where it happened, on whichever thread met it; this is how a
-  stop-server caller hears of one it did not meet itself."
+  a listen fd whose close failed (:failed or :failed-unshut), a conn taken
+  after the stop whose close failed (:strays), a live conn whose owner's close
+  failed (:failed, or :failed-unshut when its shutdown failed too) — or nil.
+  Each failure was already reported as a fault where it happened, on
+  whichever thread met it; this is how a stop-server caller hears of one it
+  did not meet itself."
   [server]
   (let [{:keys [listeners strays]} (:stop server)
-        failed (filterv #(identical? :failed @(:state %)) listeners)]
-    (when (or (seq failed) (pos? @strays))
+        failed? #(contains? #{:failed :failed-unshut} %)
+        lfds    (filterv #(failed? @(:state %)) listeners)
+        conns   (filterv #(failed? @(:fd %)) @(:conns server))]
+    (when (or (seq lfds) (pos? @strays) (seq conns))
       (ex-info "stop-server: a socket could not be closed"
                {:type :ring-chez/teardown
-                :listen-fds (mapv :fd failed)
-                :strays @strays}))))
+                :listen-fds (mapv :fd lfds)
+                :strays @strays
+                :conns (mapv :conn conns)}))))
 
 (defn stop-server
   "Stop the server: stop accepting, wait for in-flight requests to finish,
   then take every connection out of service and close the listen sockets.
   Returns nil, or throws the first fault the teardown met after carrying on
-  past it — or, for a failure another thread met (a listen fd whose close
-  failed, a stray conn), a :ring-chez/teardown ex-info (teardown-failure).
+  past it — or, for a failure another thread met (a listen fd or a conn whose
+  close failed, a stray conn), a :ring-chez/teardown ex-info
+  (teardown-failure).
 
   The drain is Igropyr's http-shutdown!: stop accepting, then let whatever is
   already running answer, rather than cutting a response off mid-write. It is
@@ -2345,7 +2362,8 @@
        (doseq [l listeners] (run-step! caught fault! #(listener-release! l)))
        ;; and one that another stop is closing right now is a syscall away
        (loop []
-         (when (and (some #(contains? #{:releasing :closing} @(:state %)) listeners)
+        (when (and (some #(contains? #{:releasing :closing :closing-unshut} @(:state %))
+                         listeners)
                     (< (mono-ms) deadline))
            (Thread/sleep 1)
            (recur))))

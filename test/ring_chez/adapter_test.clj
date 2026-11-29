@@ -2511,7 +2511,15 @@
                  true (pos? (:faults (adapter/server-stats server))))
           (check "teardown fault: the last one is kept"
                  :worker (:kind (:last-fault (adapter/server-stats server))))
-          (finally (reset! armed 0) (adapter/stop-server server)))))))
+          (finally
+            (reset! armed 0)
+            ;; the injected closes "failed", so stop-server reports those
+            ;; conns (teardown-failure); their real closes never ran
+            (try (adapter/stop-server server)
+                 (catch clojure.lang.ExceptionInfo e
+                   (if (= :ring-chez/teardown (:type (ex-data e)))
+                     (doseq [fd (:conns (ex-data e))] (real-close fd))
+                     (throw e))))))))))
 
 ;; The accept loop's only guard was a finally that freed the sockaddr, so a
 ;; throw from ONE connection's handoff unwound it and ended accepting for the
@@ -4641,21 +4649,50 @@
             ;; the close that "failed" never ran: free the fds by hand
             (doseq [l (get-in server [:stop :listeners])]
               (when (= :failed @(:state l)) (real-close (:fd l))))
+            (try (adapter/stop-server server) (catch Throwable _ nil)))))
+      ;; a listen fd whose shutdown and close both fail: still not released
+      (let [server (adapter/run-server handler {:port 0})
+            lfds   (:sockets server)]
+        (try
+          (swap! failing into (mapcat (fn [l] [[:shutdown l] [:close l]]) lfds))
+          (check "failed listener shutdown and close: :incomplete" :incomplete
+                 (adapter/force-stop! server {:timeout-ms 300}))
+          (check "failed listener shutdown and close: stop-server throws, not nil"
+                 :ring-chez/teardown
+                 (try (adapter/stop-server server) nil
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+          (finally
+            (reset! failing #{})
+            (doseq [l (get-in server [:stop :listeners])]
+              (when (= :failed-unshut @(:state l)) (real-close (:fd l))))
             (try (adapter/stop-server server) (catch Throwable _ nil))))))))
 
 ;; An owner releasing its conn shuts it down before the close. When that
 ;; shutdown fails, giving up would strand the fd: the owner holds the claim,
-;; so nobody else may ever close it. The close goes ahead.
-(defn test-owner-release-survives-a-failed-shutdown []
+;; so nobody else may ever close it. The close goes ahead — and when it fails
+;; too, the socket may still be open, which no stop may call out of service.
+;; A close that fails after a working shutdown leaves a socket out of service
+;; but not freed, which stop-server must still report.
+(defn- owner-release-after-a-failed-syscall [shutdown-fails? close-fails?]
   (let [real-shutdown native/c-shutdown
+        real-close    native/c-close
         target (atom nil)
         hold   (a/chan)
         server (adapter/run-server (holding-handler hold (promise) (atom false))
                                    {:port 0 :worker-threads 2})
-        fd     (atom nil)]
+        fd     (atom nil)
+        label  (str "failed owner "
+                    (cond (and shutdown-fails? close-fails?) "shutdown and close"
+                          shutdown-fails? "shutdown"
+                          :else "close")
+                    ": ")]
     (try
       (with-redefs [native/c-shutdown (fn [c how]
-                                        (if (= c @target) [-1 5] (real-shutdown c how)))]
+                                        (if (and shutdown-fails? (= c @target))
+                                          [-1 5]
+                                          (real-shutdown c how)))
+                    native/c-close (fn [c]
+                                     (if (and close-fails? (= c @target)) [-1 5] (real-close c)))]
         (let [known (conn-fds server)]
           (reset! fd (client-connect (:port server) 3000))
           (client-send @fd "GET /hold HTTP/1.1\r\nHost: t\r\n\r\n")
@@ -4663,16 +4700,79 @@
           (reset! target (await-conn-fd! server known)))
         ;; the handler answers with Connection: close, and its worker releases
         (a/close! hold)
-        (check "failed owner shutdown: the conn is still released" true
-               (boolean (wait-until 3000 #(zero? (:connections (adapter/server-stats server))))))
-        (check "failed owner shutdown: it leaves the live set" true
-               (boolean (wait-until 3000 #(empty? @(:conns server))))))
-      (check "failed owner shutdown: a stop then finds nothing left" :stopped
-             (adapter/force-stop! server {:timeout-ms 3000}))
+        (if-not close-fails?
+          (do (check (str label "the conn is still released") true
+                     (boolean (wait-until 3000 #(zero? (:connections (adapter/server-stats server))))))
+              (check (str label "it leaves the live set") true
+                     (boolean (wait-until 3000 #(empty? @(:conns server)))))
+              (check (str label "a stop then finds nothing left") :stopped
+                     (adapter/force-stop! server {:timeout-ms 3000})))
+          (do (wait-until 3000 #(= :worker (:kind (:last-fault (adapter/server-stats server)))))
+              (if shutdown-fails?
+                (check (str label "a stop cannot call the conn out of service") :incomplete
+                       (adapter/force-stop! server {:timeout-ms 300}))
+                (check (str label "the conn is shut down, so a stop answers :stopped") :stopped
+                       (adapter/force-stop! server {:timeout-ms 3000})))
+              (check (str label "stop-server throws, not nil") :ring-chez/teardown
+                     (try (adapter/stop-server server) nil
+                          (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))))
       (finally
         (a/close! hold)
+        ;; the close that "failed" never ran
+        (when close-fails? (some-> @target real-close))
         (some-> @fd client-close)
-        (adapter/stop-server server)))))
+        (try (adapter/stop-server server) (catch Throwable _ nil))))))
+
+(defn test-owner-release-survives-a-failed-shutdown []
+  (owner-release-after-a-failed-syscall true false)
+  (owner-release-after-a-failed-syscall true true))
+
+(defn test-stop-server-reports-an-owner-close-that-failed []
+  (owner-release-after-a-failed-syscall false true))
+
+;; A listen fd whose acceptor left before the stop is released by whichever
+;; stop comes first. While a force's pass is still closing it, after a failed
+;; shutdown, a stop-server beside it must wait for that close, and report it
+;; when it fails, rather than return nil.
+(defn test-stop-server-waits-for-a-listener-close-in-progress []
+  (let [real-shutdown native/c-shutdown
+        real-close    native/c-close
+        server  (adapter/run-server handler {:port 0})
+        ls      (get-in server [:stop :listeners])
+        lfds    (set (:sockets server))
+        closing (promise)
+        gate    (promise)
+        label   "listener close in progress: "]
+    (try
+      (with-redefs [native/c-accept   (fn [_ _ _]
+                                        (throw (ex-info "accept refused by the test" {})))
+                    native/c-shutdown (fn [c how]
+                                        (if (contains? lfds c) [-1 5] (real-shutdown c how)))
+                    native/c-close    (fn [c]
+                                        (if (contains? lfds c)
+                                          (do (deliver closing true) @gate [-1 5])
+                                          (real-close c)))]
+        ;; a connection wakes the acceptor; its accept is refused, and it leaves
+        (try (client-close (client-connect (:port server) 1000)) (catch Throwable _ nil))
+        (check (str label "the acceptor leaves before the stop") true
+               (boolean (wait-until 3000 #(every? (fn [l] @(:exited? l)) ls))))
+        (adapter/force-stop! server {:timeout-ms 0})
+        (check (str label "a force's pass is closing the listen fd") true
+               (deref closing 3000 false))
+        (let [graceful (future
+                         (try (adapter/stop-server server {:drain-timeout-ms 3000})
+                              :nil
+                              (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))]
+          (wait-until 1500 #(realized? graceful))
+          (check (str label "stop-server waits while the close runs") false (realized? graceful))
+          (deliver gate true)
+          (check (str label "and then reports the failed close") :ring-chez/teardown
+                 (deref graceful 3000 :timeout))))
+      (finally
+        (deliver gate true)
+        (doseq [l ls]
+          (when (contains? #{:failed :failed-unshut} @(:state l)) (real-close (:fd l))))
+        (try (adapter/stop-server server) (catch Throwable _ nil))))))
 
 ;; A conn accepted just as the server stops is closed by the acceptor, since
 ;; nobody else will ever see it. If that close fails the socket may still be
@@ -4713,6 +4813,36 @@
           (finally
             (reset! armed false)
             (deliver gate true)
+            (some-> @accepted real-close)
+            (reset! accepted nil)
+            (some-> @fd client-close)
+            (try (adapter/stop-server server) (catch Throwable _ nil))))))))
+
+;; The other way the acceptor closes a conn itself: one whose peer address
+;; cannot be read, which nothing else will ever see either.
+(defn test-force-stop-counts-a-stray-from-a-bad-peer []
+  (let [real-accept native/c-accept
+        real-close  native/c-close
+        accepted    (atom nil)
+        fd          (atom nil)]
+    (with-redefs [native/c-accept (fn [lfd sa salen]
+                                    (let [r (real-accept lfd sa salen)]
+                                      (when-not (neg? (first r)) (reset! accepted (first r)))
+                                      r))
+                  socket/peer-ip  (fn [_] (throw (ex-info "injected peer-address fault" {})))
+                  native/c-close  (fn [c] (if (= c @accepted) [-1 5] (real-close c)))]
+      (let [server (adapter/run-server handler {:port 0})]
+        (try
+          (reset! fd (client-connect (:port server) 3000))
+          (check "bad peer: the acceptor took the conn" true
+                 (boolean (wait-until 3000 #(some? @accepted))))
+          (wait-until 3000 #(pos? @(get-in server [:stop :strays])))
+          (check "bad peer: a stop whose stray close failed is :incomplete" :incomplete
+                 (adapter/force-stop! server {:timeout-ms 300}))
+          (check "bad peer: stop-server throws, not nil" :ring-chez/teardown
+                 (try (adapter/stop-server server) nil
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+          (finally
             (some-> @accepted real-close)
             (reset! accepted nil)
             (some-> @fd client-close)
@@ -7013,7 +7143,13 @@
   (run-test "test-unclaimed-answer-never-blocks" test-unclaimed-answer-never-blocks)
   (run-test "test-owner-release-survives-a-failed-shutdown"
             test-owner-release-survives-a-failed-shutdown)
+  (run-test "test-stop-server-reports-an-owner-close-that-failed"
+            test-stop-server-reports-an-owner-close-that-failed)
+  (run-test "test-stop-server-waits-for-a-listener-close-in-progress"
+            test-stop-server-waits-for-a-listener-close-in-progress)
   (run-test "test-force-stop-counts-a-stray-accept" test-force-stop-counts-a-stray-accept)
+  (run-test "test-force-stop-counts-a-stray-from-a-bad-peer"
+            test-force-stop-counts-a-stray-from-a-bad-peer)
 
   ;; --- Round 6: operability ---
   (run-test "test-graceful-drain" test-graceful-drain)

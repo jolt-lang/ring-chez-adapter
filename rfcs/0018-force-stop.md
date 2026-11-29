@@ -45,6 +45,8 @@ an acceptor may still call `accept()` on the number.
 :open -> :downing -> :down -> :closing -> :released
 :open -> :releasing -> :closing -> :released        (the owner shuts it itself)
                                   \-> :failed        (the close failed)
+:open -> :releasing -> :closing-unshut -> :released (the owner's shutdown failed)
+                                       \-> :failed-unshut (and so did its close)
 ```
 
 - `fd-down!` (anyone who is not the owner) acts only from `:open`, and runs
@@ -63,11 +65,15 @@ an acceptor may still call `accept()` on the number.
   A non-owner's failed shutdown is thrown, which puts the state back to
   `:open` for a later stop to retry. The owner's own shutdown before its close
   is best-effort: the close ends the socket either way, and an owner that gave
-  up would strand the number, since nobody else may close it. A failed close
-  leaves `:failed`, which a listen fd does not count as released. ENOTCONN
-  from shutdown (a peer that reset, a listener on macOS or Windows) is not a
-  failure: nothing is left to end. A conn the acceptor takes after the stop
-  and then fails to close is counted in the stop's `:strays`.
+  up would strand the number, since nobody else may close it. But a conn whose
+  owner shutdown failed is not out of service until its close succeeds
+  (`:closing-unshut`), and when that close fails too the socket may still be
+  open (`:failed-unshut`). A failed close leaves `:failed` or `:failed-unshut`,
+  which a listen fd does not count as released. ENOTCONN from shutdown (a peer
+  that reset, a listener on macOS or Windows) is not a failure: nothing is
+  left to end. A conn the acceptor closes itself — one taken after the stop,
+  or one whose peer address cannot be read — and then fails to close is
+  counted in the stop's `:strays`.
 
 Connections (`:fd` on the entry, replacing `:down?` and `:released?`) and
 listen fds use the same two functions.
@@ -118,8 +124,10 @@ Unchanged arities, drain and return value. Its drain also ends when
 once every conn it found is shut down, one that another stop was in the
 middle of shutting included — and waits for the poller and the acceptors as
 before. It throws the first fault the pass met, or, when another thread met
-it, a `:ring-chez/teardown` ex-info for a listen fd left `:failed` or a stray
-conn that could not be closed.
+it, a `:ring-chez/teardown` ex-info for a listen fd or a conn whose close
+failed (`:failed` or `:failed-unshut`), or a stray conn that could not be
+closed. It also waits, within the same bound as for the acceptors, for a
+listen fd that another stop is closing, after a failed shutdown included.
 
 ### `force-stop!`
 
