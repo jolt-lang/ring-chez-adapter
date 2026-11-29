@@ -6,8 +6,8 @@ Add the git dependency to `deps.edn`:
 {:deps
  {jolt-lang/ring-chez-adapter
   {:git/url "https://github.com/jolt-lang/ring-chez-adapter"
-   :git/tag "v0.12.0"
-   :git/sha "8c9219aa86f6187365c8d3b8461727bd8dd21a86"}}}
+   :git/tag "v0.12.1"
+   :git/sha "f775dd6cb5ce24f4cf9630a090a24a65ac21bed3"}}}
 ```
 
 Requires the `jolt` binary (Clojure on Chez Scheme, no JVM); the adapter
