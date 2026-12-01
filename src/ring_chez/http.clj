@@ -6,6 +6,7 @@
   (:require [clojure.string :as str]
             [clojure.core.async :as async]
             [clojure.java.io :as io]
+            [ring.core.protocols :as rp]
             [ring-chez.socket :as socket]
             [jolt.socket.native :as native]
             [jolt.ffi :as ffi]))
@@ -896,6 +897,106 @@
                (recur)
                :else false))))))
 
+;; --- ring.core.protocols/StreamableResponseBody -------------------------------
+;; The body types above are the adapter's own fast paths. Anything else that
+;; satisfies Ring's StreamableResponseBody (a record or reify a library hands
+;; back) is written through the protocol, the way ring's Jetty adapter writes
+;; every body. Only a body none of the fast paths took reaches this, so the
+;; protocol dispatch is never on the path of a string, bytes, seq, File,
+;; InputStream or channel response.
+
+(defn- body-stream
+  "An OutputStream for write-body-to-stream. Writes collect in a window, and
+  the head is held back until the body either closes or flushes. A body that
+  closes without flushing (a value of known size) goes out in one send framed
+  by Content-Length, as a string body would. A flush, or a full window, commits
+  to chunked framing (close-delimited on HTTP/1.0) and sends what is buffered,
+  so a body that streams reaches the client as it is written.
+
+  A write after the peer is gone throws IOException, which stops the body's
+  writer. `state` says what happened: :pending (nothing sent), :streaming,
+  :done (sent sized), :done-streamed, or :gone."
+  [conn resp keep? http10? send! state]
+  (let [win (java.io.ByteArrayOutputStream. 8192)
+        gone! (fn []
+                (vreset! state :gone)
+                (throw (java.io.IOException. "client went away")))
+        send-chunk! (fn [^bytes bs]
+                      (or (zero? (alength bs))
+                          (send! conn (if http10? bs (chunk-parts bs)))))
+        commit! (fn []
+                  (when (identical? :pending @state)
+                    (if (send! conn (head->string resp (and keep? (not http10?))
+                                                  (if http10? :none :chunked)))
+                      (vreset! state :streaming)
+                      (gone!))))
+        drain! (fn []
+                 (commit!)
+                 (let [bs (.toByteArray win)]
+                   (.reset win)
+                   (when-not (send-chunk! bs) (gone!))))
+        check! (fn []
+                 (case @state
+                   :gone (throw (java.io.IOException. "client went away"))
+                   (:done :done-streamed) (throw (java.io.IOException. "response body is closed"))
+                   nil))]
+    (proxy [java.io.OutputStream] []
+      (write
+        ([b]
+         (check!)
+         ;; jolt hands write(byte[]) to this arity, as well as write(int)
+         (if (bytes? b)
+           (.write win ^bytes b 0 (alength ^bytes b))
+           (.write win (int b)))
+         (when (>= (.size win) stream-window) (drain!)))
+        ([bs off len]
+         (check!)
+         (.write win ^bytes bs (int off) (int len))
+         (when (>= (.size win) stream-window) (drain!))))
+      (flush []
+        (check!)
+        (drain!))
+      (close []
+        (case @state
+          :pending (let [bs (.toByteArray win)]
+                     (vreset! state (if (send! conn [(head->string resp keep? (alength bs)) bs])
+                                      :done
+                                      :gone)))
+          :streaming (let [bs (.toByteArray win)]
+                       (.reset win)
+                       (vreset! state (if (and (send-chunk! bs)
+                                               (or http10? (send! conn "0\r\n\r\n")))
+                                        :done-streamed
+                                        :gone)))
+          nil)))))
+
+(defn- send-streamable!
+  "Write body b through ring.core.protocols/write-body-to-stream. True when the
+  connection may be reused."
+  [conn resp b keep? http10? send!]
+  (let [state (volatile! :pending)
+        ^java.io.OutputStream os (body-stream conn resp keep? http10? send! state)]
+    (try
+      (rp/write-body-to-stream b resp os)
+      ;; Ring: "The stream will be closed after the value had been written",
+      ;; by the adapter, so a body that never closes it still ends
+      (.close os)
+      (catch java.io.IOException e
+        ;; the peer left mid-body and the writer was stopped: nothing to report
+        (when-not (identical? :gone @state) (throw e))))
+    (and keep?
+         (case @state
+           :done true
+           ;; chunked on 1.1 keeps the connection; close-delimited 1.0 ends it
+           :done-streamed (not http10?)
+           false))))
+
+(defn- native-body?
+  "A body one of send-response's own paths writes. Strings first: they are
+  nearly every response, and this is all they pay."
+  [b]
+  (or (string? b) (nil? b) (bytes? b) (seq? b) (vector? b)))
+
 (defn- status-forbids-body?
   "1xx, 204 and 304 are defined as bodyless: a client stops at the blank line
   whatever follows it, so writing a body desynchronises a persistent connection
@@ -990,5 +1091,8 @@
                  (pump-stream! conn in prefix false send!)
                  keep?))))
 
+      (or (native-body? b) (not (satisfies? rp/StreamableResponseBody b)))
+      (and (send! conn (response->parts resp keep?)) keep?)
+
       :else
-      (and (send! conn (response->parts resp keep?)) keep?))))
+      (send-streamable! conn resp b keep? http10? send!))))
