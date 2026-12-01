@@ -633,6 +633,33 @@ next put return `false` instead of hanging.
     {:status 200 :headers {"Content-Type" "text/plain"} :body ch}))
 ```
 
+### `StreamableResponseBody`
+
+A body of any other type that satisfies Ring's
+`ring.core.protocols/StreamableResponseBody` (a record or `reify` a library
+returns) is written through `write-body-to-stream`, the way Ring's Jetty adapter
+writes it. If the body closes the stream without flushing, it goes out in one
+send with `Content-Length`. A `flush`, or more than 64 KiB written, switches the
+response to chunked (close-delimited on HTTP/1.0), so a body that streams reaches
+the client as it writes. If the body never closes the stream, the adapter closes
+it when `write-body-to-stream` returns, and a write after the client has gone
+throws `IOException`.
+
+Strings, byte arrays, seqs, vectors, `File`s, `InputStream`s and channels keep
+their own paths and never reach the protocol. Their encoding is UTF-8 whatever
+the `Content-Type` charset is.
+
+```clojure
+(require '[ring.core.protocols :as rp])
+(defrecord Lines [xs]
+  rp/StreamableResponseBody
+  (write-body-to-stream [_ _ out]
+    (let [w (java.io.OutputStreamWriter. out "UTF-8")]
+      (doseq [x xs] (.write w (str x "\n")) (.flush w)))))  ; a chunk per line
+
+(fn [req] {:status 200 :body (->Lines ["a" "b" "c"])})
+```
+
 ## Server-Sent Events
 
 `ring-chez.sse` formats and sends events in the Igropyr style — multi-line
@@ -675,9 +702,11 @@ test vector) and then your fn owns the connection through a session:
 
 - `ws/recv!` blocks for the next message, answers pings, reassembles
   fragmented messages, and returns `{:type :text :data s}` /
-  `{:type :binary :data bytes}` / `{:type :close}` (`:close` covers peer close
-  — echoed with the peer's own status code per RFC 6455 §5.5.1 — timeouts, and
-  vanishes). `:binary` data is a byte array.
+  `{:type :binary :data bytes}` / `{:type :close :code n :reason s}` (`:close`
+  covers peer close, which is echoed with the peer's own status code per RFC
+  6455 §5.5.1, as well as timeouts and peers that vanish). `:code` is the
+  peer's code, the code this side sent if it closed first, or `1006` when no
+  close frame came. `:binary` data is a byte array.
 - `ws/send!` sends a text frame, `ws/send-binary!` a binary frame (byte array,
   or any seq of octets), `ws/close!` a close frame; all return `false` once the
   peer is gone. `(ws/close! session code)` and `(ws/close! session code
@@ -706,6 +735,47 @@ an `upgrade` token in `Connection`, `Sec-WebSocket-Version: 13`, and a
 websocket without meeting all of that gets `400`, as does an upgrade that also
 declares a request body (its octets would otherwise be read as frames). Other
 requests go to the Ring handler as usual.
+
+### Ring websockets (`ring.websocket`)
+
+Without `:ws-handler`, upgrade requests reach the Ring handler, which can answer
+with a Ring 1.11 websocket response. A handler written for `ring.websocket` runs
+unchanged:
+
+```clojure
+(require '[ring.websocket :as ws])   ; from ring-core; the protocols ship with the adapter
+(defn handler [req]
+  (if (ws/upgrade-request? req)
+    {::ws/listener {:on-open    (fn [socket] (ws/send socket "welcome"))
+                    :on-message (fn [socket msg] (ws/send socket msg))
+                    :on-close   (fn [socket code reason] (println "closed" code reason))}
+     ::ws/protocol (first (ws/request-protocols req))}   ; optional subprotocol
+    {:status 200 :body "hi"}))
+```
+
+- The listener can be a map or anything that satisfies
+  `ring.websocket.protocols/Listener`. If it also satisfies `PingListener`, or
+  is a map with `:on-ping`, it handles pings. Otherwise each ping gets a pong
+  automatically.
+- `on-message` receives a `String` for text and a `java.nio.ByteBuffer` for
+  binary, and `on-ping`/`on-pong` receive their data as a `ByteBuffer`.
+  `on-close` gets the code and reason: the peer's, the one the handler closed
+  with, or `1006` if the peer vanished.
+- The socket implements `Socket` and `AsyncSocket`, so `ws/send` (a String, a
+  ByteBuffer or a byte array), `ws/ping`, `ws/pong`, `ws/close` and `ws/open?`
+  work from callbacks or from any other thread. Sends that fail throw
+  `IOException`. An async send finishes before it returns, and its callback
+  runs on the sending thread.
+- If a callback throws, the exception goes to `on-error`, the connection closes
+  with `1011`, and `on-close` still runs.
+- The handshake checks are the same as above. If the request isn't a complete
+  handshake, a listener response gets `400` and never a `101`.
+- A `:ws-handler` session is the same `Socket`, so `ws/send` and the rest work
+  on it as well.
+
+Checking for a websocket response costs an ordinary request one keyword lookup
+on the response map. The Listener protocol is resolved once per connection,
+not once per message.
 
 ## TLS
 
