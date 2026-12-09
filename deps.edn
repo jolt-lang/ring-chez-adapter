@@ -41,12 +41,12 @@
  ;; and Listener are what a handler's {:ring.websocket/listener l} response and
  ;; ring.websocket's send/ping/close are written against.
  :deps {ring/ring-core-protocols {:git/url "https://github.com/ring-clojure/ring"
-                                  :git/tag "1.15.5"
-                                  :git/sha "75914ca942330ae6f8499b0ab9adda4664ad5f1b"
+                                  :git/tag "1.15.6"
+                                  :git/sha "6238fe0e2e4506e28a0ce6ade9ae514f7b02cbee"
                                   :deps/root "ring-core-protocols"}
         ring/ring-websocket-protocols {:git/url "https://github.com/ring-clojure/ring"
-                                       :git/tag "1.15.5"
-                                       :git/sha "75914ca942330ae6f8499b0ab9adda4664ad5f1b"
+                                       :git/tag "1.15.6"
+                                       :git/sha "6238fe0e2e4506e28a0ce6ade9ae514f7b02cbee"
                                        :deps/root "ring-websocket-protocols"}
         jolt-lang/jolt-crypto {:git/url "https://github.com/jolt-lang/crypto"
                                :git/tag "v0.6.0"
@@ -68,8 +68,8 @@
                    ;; ring-core for ring.websocket: the suite drives the
                    ;; adapter's sockets with Ring's own functions
                    :extra-deps {ring/ring-core {:git/url "https://github.com/ring-clojure/ring"
-                                                :git/tag "1.15.5"
-                                                :git/sha "75914ca942330ae6f8499b0ab9adda4664ad5f1b"
+                                                :git/tag "1.15.6"
+                                                :git/sha "6238fe0e2e4506e28a0ce6ade9ae514f7b02cbee"
                                                 :deps/root "ring-core"}
                                 jolt-lang/http-client
                                 {:git/url "https://github.com/jolt-lang/http-client"
