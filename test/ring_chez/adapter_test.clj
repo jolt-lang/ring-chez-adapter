@@ -10,6 +10,9 @@
             [ring-chez.middleware.static :as static]
             [ring-chez.middleware.proxy :as proxy]
             [ring-chez.websocket :as ws]
+            [ring.websocket :as rws]
+            [ring.websocket.protocols :as wsp]
+            [ring.core.protocols :as rp]
             [jolt.http-client :as http]
             [clojure.string :as str]
             [clojure.core.async :as a]
@@ -6934,6 +6937,292 @@
           (client-close fd))
         (finally (adapter/stop-server @server))))))
 
+;; --- Ring protocols: ring.websocket.protocols and ring.core.protocols ---------
+;; Validation against Ring itself: the handlers below are written for
+;; ring.websocket (its functions, its map listener, its records), and the
+;; bodies for ring.core.protocols/StreamableResponseBody, with nothing
+;; adapter-specific in them.
+
+(defn- ring-ws-open
+  "Open a websocket on port with the given extra request header lines; [fd head]."
+  [port & header-lines]
+  (let [fd (client-connect port 5000)]
+    (client-send fd (str "GET /ws?room=1 HTTP/1.1\r\nHost: t\r\n"
+                         "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                         "Sec-WebSocket-Version: 13\r\n"
+                         (apply str (map #(str % "\r\n") header-lines))
+                         "\r\n"))
+    [fd (ws-read-handshake! fd)]))
+
+(defn- frame-text [f] [(:opcode f) (bytes->str (:payload f))])
+
+(defn- bb->str [^java.nio.ByteBuffer bb]
+  (let [a (byte-array (.remaining bb))]
+    (.get (.duplicate bb) a)
+    (String. a "UTF-8")))
+
+(defn- test-ring-map-listener* [strategy port]
+  (let [seen (atom []) closed (promise)
+        server (adapter/run-server
+                 (fn [req]
+                   (if (rws/upgrade-request? req)
+                     {:ring.websocket/listener
+                      {:on-open    (fn [s] (rws/send s "welcome") (rws/ping s))
+                       :on-message (fn [s m]
+                                     (swap! seen conj m)
+                                     (cond
+                                       (instance? java.nio.ByteBuffer m) (rws/send s m)
+                                       (= m "bye") (rws/close s 1000 "done")
+                                       :else (rws/send s (str "echo " m " " (:query-string req)))))
+                       :on-close   (fn [s c r] (deliver closed [c r (rws/open? s)]))}
+                      :ring.websocket/protocol (first (rws/request-protocols req))}
+                     {:status 200 :body "plain"}))
+                 {:port port :strategy strategy})
+        tag (str "ring ws map (" (name strategy) "): ")]
+    (try
+      (Thread/sleep 250)
+      (let [[fd head] (ring-ws-open port "Sec-WebSocket-Protocol: chat, superchat")]
+        (check-has (str tag "101") "101 Switching Protocols" head)
+        (check-has (str tag "accept key") "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" head)
+        (check-has (str tag "subprotocol chosen") "Sec-WebSocket-Protocol: chat\r\n" head)
+        (check (str tag "on-open send") [1 "welcome"] (frame-text (ws-read-server-frame fd)))
+        (check (str tag "ring.websocket/ping") 9 (:opcode (ws-read-server-frame fd)))
+        (t-send-bytes fd (ws-client-frame 0x1 (utf8-bytes "hi")))
+        (check (str tag "echo, handler closes over the request")
+               [1 "echo hi room=1"] (frame-text (ws-read-server-frame fd)))
+        ;; a map without :on-ping: Ring's default answers with a pong
+        (t-send-bytes fd (ws-client-frame 0x9 (utf8-bytes "p")))
+        (check (str tag "default pong") [10 "p"] (frame-text (ws-read-server-frame fd)))
+        ;; binary arrives as a ByteBuffer and goes back out as one
+        (t-send-bytes fd (ws-client-frame 0x2 [0 1 2 255]))
+        (let [f (ws-read-server-frame fd)]
+          (check (str tag "binary echo") [2 [0 1 2 255]] [(:opcode f) (:payload f)]))
+        (t-send-bytes fd (ws-client-frame 0x1 (utf8-bytes "bye")))
+        (let [f (ws-read-server-frame fd)]
+          (check (str tag "close frame code") 1000 (ws-close-code f))
+          (check (str tag "close frame reason") "done" (bytes->str (drop 2 (:payload f)))))
+        (t-send-bytes fd (ws-client-frame 0x8 [0x03 0xe8]))
+        (check (str tag "on-close: code, reason, closed") [1000 "done" false]
+               (deref closed 3000 :timeout))
+        (check (str tag "message kinds") ["hi" :byte-buffer "bye"]
+               (mapv #(if (instance? java.nio.ByteBuffer %) :byte-buffer %) @seen))
+        (client-close fd))
+      ;; the same server still answers plain requests
+      (let [fd (client-connect port 3000)]
+        (client-send fd "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        (check-has (str tag "plain request served") "plain" (client-recv fd))
+        (client-close fd))
+      (finally (adapter/stop-server server)))))
+
+(defn test-ring-map-listener []
+  (test-ring-map-listener* :threads 8700)
+  (test-ring-map-listener* :fibers 8701))
+
+(defrecord RecordListener [events]
+  wsp/Listener
+  (on-open [_ s] (swap! events conj [:open]))
+  (on-message [_ s m] (swap! events conj [:message m]) (rws/send s (str "got " m)))
+  (on-pong [_ s d] (swap! events conj [:pong (bb->str d)]))
+  (on-error [_ s e] (swap! events conj [:error (ex-message e)]))
+  (on-close [_ s c r] (swap! events conj [:close c r]))
+  wsp/PingListener
+  (on-ping [_ s d] (swap! events conj [:ping (bb->str d)]) (rws/pong s "custom")))
+
+(defn test-ring-record-listener []
+  ;; a record listener, PingListener included: on-ping replaces the automatic
+  ;; pong, on-pong sees the peer's pongs, and on-close gets the peer's own
+  ;; code and reason
+  (let [events (atom [])
+        server (adapter/run-server
+                 (fn [_] {:ring.websocket/listener (->RecordListener events)})
+                 {:port 8702})]
+    (try
+      (Thread/sleep 250)
+      (let [[fd head] (ring-ws-open 8702)]
+        (check-has "ring ws record: 101" "101" head)
+        (check "ring ws record: no subprotocol asked, none sent"
+               false (str/includes? head "Sec-WebSocket-Protocol"))
+        (t-send-bytes fd (ws-client-frame 0x9 (utf8-bytes "pi")))
+        (check "ring ws record: on-ping's own pong" [10 "custom"] (frame-text (ws-read-server-frame fd)))
+        (t-send-bytes fd (ws-client-frame 0xA (utf8-bytes "po")))
+        (t-send-bytes fd (ws-client-frame 0x1 (utf8-bytes "m")))
+        (check "ring ws record: message answered" [1 "got m"] (frame-text (ws-read-server-frame fd)))
+        (t-send-bytes fd (ws-client-frame 0x8 (concat [0x0f 0xa1] (utf8-bytes "gone"))))
+        (let [f (ws-read-server-frame fd)]
+          (check "ring ws record: peer's code echoed" 4001 (ws-close-code f)))
+        (Thread/sleep 200)
+        (check "ring ws record: callbacks in order"
+               [[:open] [:ping "pi"] [:pong "po"] [:message "m"] [:close 4001 "gone"]]
+               @events)
+        (client-close fd))
+      (finally (adapter/stop-server server)))))
+
+(defn test-ring-listener-errors []
+  ;; a callback that throws goes to on-error, the connection closes with 1011,
+  ;; and on-close still runs; a peer that vanishes is 1006
+  (let [events (atom [])
+        server (adapter/run-server
+                 (fn [_]
+                   {:ring.websocket/listener
+                    {:on-message (fn [_ m] (when (= m "boom") (throw (ex-info "kaboom" {}))))
+                     :on-error   (fn [_ e] (swap! events conj [:error (ex-message e)]))
+                     :on-close   (fn [_ c _] (swap! events conj [:close c]))}})
+                 {:port 8703})]
+    (try
+      (Thread/sleep 250)
+      (let [[fd _] (ring-ws-open 8703)]
+        (t-send-bytes fd (ws-client-frame 0x1 (utf8-bytes "boom")))
+        (check "ring ws error: 1011 on the wire" 1011 (ws-close-code (ws-read-server-frame fd)))
+        (Thread/sleep 200)
+        (check "ring ws error: on-error, then on-close"
+               [[:error "kaboom"] [:close 1011]] @events)
+        (client-close fd))
+      (reset! events [])
+      (let [[fd _] (ring-ws-open 8703)]
+        (client-close fd)
+        (Thread/sleep 300)
+        (check "ring ws error: peer vanished is 1006" [[:close 1006]] @events))
+      (finally (adapter/stop-server server)))))
+
+(defn test-ring-listener-needs-a-handshake []
+  ;; a listener answering a request that is not a whole RFC 6455 handshake is
+  ;; a failed handshake, never a 101
+  (let [server (adapter/run-server
+                 (fn [_] {:ring.websocket/listener {}})
+                 {:port 8704})]
+    (try
+      (Thread/sleep 250)
+      (let [fd (client-connect 8704 3000)]
+        (client-send fd "GET /ws HTTP/1.1\r\nHost: t\r\n\r\n")
+        (check-has "ring ws: plain request with a listener is 400" "400" (client-recv fd))
+        (client-close fd))
+      (let [fd (client-connect 8704 3000)]
+        (client-send fd (str "GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\n"
+                             "Connection: Upgrade\r\nSec-WebSocket-Key: short\r\n"
+                             "Sec-WebSocket-Version: 13\r\n\r\n"))
+        (check-has "ring ws: bad key is 400" "400" (client-recv fd))
+        (client-close fd))
+      (finally (adapter/stop-server server)))))
+
+(defn test-ring-socket-protocols []
+  ;; the :ws-handler session is a Ring Socket too: ring.websocket's functions,
+  ;; send-async's callbacks, and a ByteBuffer read from its position
+  (let [result (promise)
+        server (ws-echo-server
+                 8705
+                 (fn [s]
+                   (let [ok (promise)]
+                     (rws/send s "a" #(deliver ok :ok) #(deliver ok %))
+                     (rws/send s (doto (java.nio.ByteBuffer/wrap (.getBytes "xbin" "UTF-8"))
+                                   (.position 1)))
+                     (rws/pong s)
+                     (let [open-before (rws/open? s)]
+                       (rws/close s)
+                       (deliver result [@ok open-before (rws/open? s)
+                                        (try (rws/send s "late") :sent
+                                             (catch java.io.IOException _ :threw))
+                                        (let [fail (promise)]
+                                          (rws/send s "late" #(deliver fail :ok) (fn [_] (deliver fail :failed)))
+                                          @fail)])))))]
+    (try
+      (Thread/sleep 250)
+      (let [fd (ws-open 8705)]
+        (check "ring socket: async send" [1 "a"] (frame-text (ws-read-server-frame fd)))
+        (check "ring socket: ByteBuffer from its position" [2 "bin"] (frame-text (ws-read-server-frame fd)))
+        (check "ring socket: unsolicited pong" [10 ""] (frame-text (ws-read-server-frame fd)))
+        (let [f (ws-read-server-frame fd)]
+          (check "ring socket: close is 1000 Normal Closure" 1000 (ws-close-code f))
+          (check "ring socket: close reason" "Normal Closure" (bytes->str (drop 2 (:payload f)))))
+        (check "ring socket: callbacks, open?, send after close"
+               [:ok true false :threw :failed] (deref result 3000 :timeout))
+        (client-close fd))
+      (finally (adapter/stop-server server)))))
+
+(defrecord FixedBody [s]
+  rp/StreamableResponseBody
+  (write-body-to-stream [_ _ out]
+    (.write ^java.io.OutputStream out (.getBytes ^String s "UTF-8"))
+    (.close ^java.io.OutputStream out)))
+
+(defrecord FlushingBody [parts]
+  rp/StreamableResponseBody
+  (write-body-to-stream [_ _ out]
+    ;; no close: the adapter closes it, as Ring requires
+    (let [w (java.io.OutputStreamWriter. out "UTF-8")]
+      (doseq [p parts] (.write w ^String p) (.flush w)))))
+
+(defn- test-streamable-body* [strategy port]
+  (let [tag (str "streamable (" (name strategy) "): ")
+        big (apply str (repeat 70000 "y"))
+        server (adapter/run-server
+                 (fn [req]
+                   {:status 200 :headers {"Content-Type" "text/plain"}
+                    :body (case (:uri req)
+                            "/fixed" (->FixedBody "héllo")
+                            "/flush" (->FlushingBody ["one " "two " "three"])
+                            "/big"   (->FixedBody big)
+                            ;; reify, the other way a library hands one over
+                            "/reify" (reify rp/StreamableResponseBody
+                                       (write-body-to-stream [_ _ out]
+                                         (.write ^java.io.OutputStream out 65)
+                                         (.close ^java.io.OutputStream out))))})
+                 {:port port :strategy strategy})]
+    (try
+      (Thread/sleep 250)
+      ;; closes without flushing: Content-Length, and the connection lives on
+      (let [fd (client-connect port 3000)]
+        (client-send fd "GET /fixed HTTP/1.1\r\nHost: t\r\n\r\n")
+        (let [r (client-recv fd)]
+          (check-has (str tag "sized: Content-Length") "Content-Length: 6\r\n" r)
+          (check-has (str tag "sized: body") "\r\n\r\nhéllo" r))
+        (client-send fd "GET /reify HTTP/1.1\r\nHost: t\r\n\r\n")
+        (let [r (client-recv fd)]
+          (check-has (str tag "reify on the same connection") "Content-Length: 1\r\n" r)
+          (check (str tag "reify body") true (str/ends-with? r "\r\n\r\nA")))
+        (client-close fd))
+      ;; flushes: chunked, each flush its own chunk, and keep-alive survives
+      (let [fd (client-connect port 3000)]
+        (client-send fd "GET /flush HTTP/1.1\r\nHost: t\r\n\r\n")
+        (let [raw (client-recv-until-bytes fd "0\r\n\r\n")
+              view (String. ^bytes raw "ISO-8859-1")
+              i (+ 4 (str/index-of view "\r\n\r\n"))]
+          (check-has (str tag "flushed: chunked") "Transfer-Encoding: chunked" view)
+          (check-has (str tag "flushed: a chunk per flush") "4\r\none \r\n4\r\ntwo \r\n5\r\nthree\r\n0\r\n\r\n" view)
+          (check (str tag "flushed: body") "one two three"
+                 (String. ^bytes (dechunk (java.util.Arrays/copyOfRange ^bytes raw (int i) (alength ^bytes raw))) "UTF-8")))
+        (client-send fd "GET /fixed HTTP/1.1\r\nHost: t\r\n\r\n")
+        (check-has (str tag "keep-alive after a chunked body") "héllo" (client-recv fd))
+        (client-close fd))
+      ;; past the window: committed to chunked without a flush
+      (let [fd (client-connect port 3000)]
+        (client-send fd "GET /big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        (let [raw (client-recv-until-bytes fd "\r\n0\r\n\r\n")
+              view (String. ^bytes raw "ISO-8859-1")
+              i (+ 4 (str/index-of view "\r\n\r\n"))]
+          (check-has (str tag "big: chunked") "Transfer-Encoding: chunked" view)
+          (check (str tag "big: whole body") 70000
+                 (alength ^bytes (dechunk (java.util.Arrays/copyOfRange ^bytes raw (int i) (alength ^bytes raw))))))
+        (client-close fd))
+      ;; HTTP/1.0 has no chunked framing: close-delimited
+      (let [fd (client-connect port 3000)]
+        (client-send fd "GET /flush HTTP/1.0\r\n\r\n")
+        (let [r (client-recv-all fd)]
+          (check (str tag "1.0: not chunked") false (str/includes? r "chunked"))
+          (check (str tag "1.0: close-delimited body") true (str/ends-with? r "\r\n\r\none two three")))
+        (client-close fd))
+      ;; HEAD writes no body, and does not run the writer
+      (let [fd (client-connect port 3000)]
+        (client-send fd "HEAD /fixed HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        (check (str tag "HEAD: head only") true (str/ends-with? (client-recv-all fd) "\r\n\r\n"))
+        (client-close fd))
+      (finally (adapter/stop-server server)))))
+
+(defn test-streamable-body []
+  (test-streamable-body* :threads 8706)
+  (test-streamable-body* :fibers 8707))
+
+
 (defn run-test
   "Run one test, attributing a throw to it instead of ending the run. A test
   that dies on a socket error — an EPIPE from a peer that closed a beat early,
@@ -7255,6 +7544,14 @@
   (run-test "test-tls-unclaimed-gets-no-plaintext" test-tls-unclaimed-gets-no-plaintext)
   (run-test "test-handler-on-fiber" test-handler-on-fiber)
   (run-test "test-handler-on-fiber-options" test-handler-on-fiber-options)
+
+  ;; --- Ring protocols ---
+  (run-test "test-ring-map-listener" test-ring-map-listener)
+  (run-test "test-ring-record-listener" test-ring-record-listener)
+  (run-test "test-ring-listener-errors" test-ring-listener-errors)
+  (run-test "test-ring-listener-needs-a-handshake" test-ring-listener-needs-a-handshake)
+  (run-test "test-ring-socket-protocols" test-ring-socket-protocols)
+  (run-test "test-streamable-body" test-streamable-body)
 
   (if (zero? @failures)
     (println "all passed")

@@ -33,9 +33,24 @@
  ;; without OpenSSL.
  ;;
  ;; jolt-lang/multipart is the RFC 7578 parser under ring-chez.middleware.multipart.
- :deps {jolt-lang/jolt-crypto {:git/url "https://github.com/jolt-lang/crypto"
-                               :git/tag "v0.2.1"
-                               :git/sha "b9c64853243750ee65815144adfb69cc7ccacfe8"}
+ ;;
+ ;; Ring's two protocol modules, each one small file of defprotocols: the
+ ;; adapter implements them so code written against Ring runs here unchanged.
+ ;; ring-core-protocols' StreamableResponseBody writes any response body the
+ ;; adapter has no fast path of its own for; ring-websocket-protocols' Socket
+ ;; and Listener are what a handler's {:ring.websocket/listener l} response and
+ ;; ring.websocket's send/ping/close are written against.
+ :deps {ring/ring-core-protocols {:git/url "https://github.com/ring-clojure/ring"
+                                  :git/tag "1.15.6"
+                                  :git/sha "6238fe0e2e4506e28a0ce6ade9ae514f7b02cbee"
+                                  :deps/root "ring-core-protocols"}
+        ring/ring-websocket-protocols {:git/url "https://github.com/ring-clojure/ring"
+                                       :git/tag "1.15.6"
+                                       :git/sha "6238fe0e2e4506e28a0ce6ade9ae514f7b02cbee"
+                                       :deps/root "ring-websocket-protocols"}
+        jolt-lang/jolt-crypto {:git/url "https://github.com/jolt-lang/crypto"
+                               :git/tag "v0.7.0"
+                               :git/sha "b34b9537c37b84a3292551954491651957350cd6"}
         jolt-lang/multipart {:git/url "https://github.com/jolt-lang/multipart"
                              :git/tag "v0.1.3"
                              :git/sha "4c9326ab7a88d4551f20c77b4135bfde4d6308a5"}}
@@ -50,10 +65,16 @@
  ;; before it reaches a socket, because it writes sockaddr bytes with the
  ;; pre-0.8.0 ffi/write argument order. v0.0.6 carries that fix.
   :aliases {:test {:extra-paths ["test"]
-                   :extra-deps {jolt-lang/http-client
+                   ;; ring-core for ring.websocket: the suite drives the
+                   ;; adapter's sockets with Ring's own functions
+                   :extra-deps {ring/ring-core {:git/url "https://github.com/ring-clojure/ring"
+                                                :git/tag "1.15.6"
+                                                :git/sha "6238fe0e2e4506e28a0ce6ade9ae514f7b02cbee"
+                                                :deps/root "ring-core"}
+                                jolt-lang/http-client
                                 {:git/url "https://github.com/jolt-lang/http-client"
-                                :git/tag "v0.1.4"
-                                :git/sha "e0c935e99b92db8e0934867f1cebcf11b3f837a5"}}
+                                :git/tag "v0.1.14"
+                                :git/sha "20b5d25c265094f380f31c32f8d69c742fe5cc46"}}
                    :main-opts ["-m" "ring-chez.adapter-test"]}
            :bench {:extra-paths ["test"]
                    :main-opts ["-m" "ring-chez.bench"]}}

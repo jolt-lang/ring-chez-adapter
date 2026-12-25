@@ -11,11 +11,17 @@
 
    recv! answers pings, reassembles fragments, and fails the connection with
    the RFC's status codes (1002 protocol error, 1007 invalid UTF-8, 1009
-   message too big) rather than handing a malformed message to the caller."
+   message too big) rather than handing a malformed message to the caller.
+
+   A session is also a ring.websocket.protocols Socket and AsyncSocket, so
+   ring.websocket's send, ping, pong, close and open? work on it, and
+   run-listener! drives a Ring 1.11 Listener over one."
   (:require [jolt.ffi :as ffi]
             [jolt.socket.native :as native]
+            [ring.websocket.protocols :as p]
             [ring-chez.cas :refer [cas!]]
-            [ring-chez.socket :as socket]))
+            [ring-chez.socket :as socket])
+  (:import (java.nio ByteBuffer)))
 
 ;; Igropyr's caps (websocket.sc:26-28). A declared length is never a memory
 ;; reservation: a frame past max-frame is refused from its header alone, and a
@@ -321,7 +327,9 @@
                       {:bs (byte-array 4096) :start 0 :end 0}))
               (atom false))
     :io io
-    :send-lock (Object.))))
+    :send-lock (Object.)
+    ;; [code reason] of the close frame this side sent, once it has
+    :closed-with (atom nil))))
 
 (defn- send-bytes
   "Raw octets to the peer; true on success, false once the peer is gone. One at a
@@ -400,12 +408,15 @@
   throws IllegalArgumentException."
   ([session]
    (when (cas! (:closed? session) false true)
+     ;; 1005: what a peer reports for a close that carried no status
+     (some-> (:closed-with session) (reset! [1005 ""]))
      (send-bytes session (encode-frame 0x8 empty-bytes)))
    true)
   ([session code] (close! session code ""))
   ([session code reason]
    (let [payload (close-payload code reason)]
      (when (cas! (:closed? session) false true)
+       (some-> (:closed-with session) (reset! [code (str reason)]))
        (send-bytes session (encode-frame 0x8 payload))))
    true))
 
@@ -414,6 +425,7 @@
   message too big, or a peer's own code echoed back)."
   [session code]
   (when (cas! (:closed? session) false true)
+    (some-> (:closed-with session) (reset! [code ""]))
     (send-bytes session
                 (encode-frame 0x8 (byte-array [(unchecked-byte (bit-shift-right code 8))
                                                (unchecked-byte (bit-and 0xff code))]))))
@@ -458,13 +470,31 @@
         (fill! session) (recur)
         :else :close))))
 
+(defn- closed
+  "recv!'s answer once the session is over: the close code and reason, as a
+  Ring listener's on-close takes them. The peer's own code when it closed;
+  the code this side sent when it did (1002, 1007, 1009, or the handler's);
+  1006, the RFC's abnormal closure, when the peer just vanished."
+  ([session]
+   (let [[code reason] (some-> (:closed-with session) deref)]
+     (closed (or code 1006) (or reason ""))))
+  ([code reason] {:type :close :code code :reason reason}))
+
+(defn- fail-with! [session code]
+  (fail! session code)
+  (closed session))
+
 (defn recv!
   "Blocking read of one message. Pings are answered and pongs ignored (control
   frames never surface), fragments are reassembled, and a message that breaks
   the protocol closes the connection with the RFC's status code instead of
   reaching the caller. Returns {:type :text :data s} | {:type :binary :data
-  bytes} | {:type :close} — :close also covers a peer close (echoed per RFC
-  6455 §5.5.1), a timeout, and a peer that vanished."
+  bytes} | {:type :close :code n :reason s} — :close also covers a peer close
+  (echoed per RFC 6455 §5.5.1), a timeout, and a peer that vanished (1006).
+
+  A session carrying :on-ping, a fn of the ping's payload bytes, has it called
+  instead of the automatic pong; one carrying :on-pong has it called with each
+  pong's payload. run-listener! sets them for a Ring listener."
   [session]
   (letfn [(deliver-msg [op parts total]
             (let [body (byte-array total)]
@@ -476,18 +506,22 @@
               (cond
                 (= 2 op) {:type :binary :data body}
                 (valid-utf8? body) {:type :text :data (String. body "UTF-8")}
-                :else (do (fail! session 1007) {:type :close}))))]
+                :else (fail-with! session 1007))))]
     (if @(:closed? session)
-      {:type :close}
+      (closed session)
       ;; op: opcode of the message in progress (nil = none); size: octets so far
       (loop [op nil, parts (), size 0, fragments 0]
         (let [f (next-frame! session)]
           (if-not (map? f)
-            (do (case f
-                  :protocol-error (fail! session 1002)
-                  :message-too-large (fail! session 1009)
-                  (close! session))
-                {:type :close})
+            (case f
+              :protocol-error (fail-with! session 1002)
+              :message-too-large (fail-with! session 1009)
+              ;; EOF or a read timeout: no close frame came. If this side had
+              ;; already sent one, that close is the answer; otherwise the
+              ;; peer vanished, which the RFC calls 1006
+              (let [ours (some-> (:closed-with session) deref)]
+                (close! session)
+                (if ours (closed session) (closed 1006 ""))))
             (let [fop (:op f)
                   ^bytes payload (:payload f)
                   new-size (+ size (alength payload))]
@@ -495,27 +529,35 @@
                 ;; ping -> pong. The pong can fail (a peer that stopped
                 ;; reading makes it time out); carrying on into another read
                 ;; on a dead connection is how a session parks forever.
-                (= 9 fop) (if (send-frame! session 0xA payload)
-                            (recur op parts size fragments)
-                            {:type :close})
-                (= 10 fop) (recur op parts size fragments)     ; pong
+                (= 9 fop) (if-let [on-ping (:on-ping session)]
+                            (do (on-ping payload)
+                                (recur op parts size fragments))
+                            (if (send-frame! session 0xA payload)
+                              (recur op parts size fragments)
+                              (closed session)))
+                (= 10 fop) (do (when-let [on-pong (:on-pong session)]
+                                 (on-pong payload))
+                               (recur op parts size fragments))
 
                 (= 8 fop)
                 (let [n (alength payload)]
-                  (cond
-                    (zero? n) (close! session)
-                    :else (let [code (+ (bit-shift-left (u8 payload 0) 8) (u8 payload 1))]
-                            ;; a conforming peer expects its own code back;
-                            ;; answering with an empty close made every clean
-                            ;; shutdown look like "no status received"
-                            (fail! session (if (valid-close-code? code) code 1002))))
-                  {:type :close})
+                  (if (zero? n)
+                    (do (close! session) (closed 1005 ""))
+                    (let [code (+ (bit-shift-left (u8 payload 0) 8) (u8 payload 1))]
+                      ;; a conforming peer expects its own code back;
+                      ;; answering with an empty close made every clean
+                      ;; shutdown look like "no status received"
+                      (if (valid-close-code? code)
+                        (let [reason (java.util.Arrays/copyOfRange payload 2 n)]
+                          (fail! session code)
+                          (closed code (if (valid-utf8? reason) (String. reason "UTF-8") "")))
+                        (fail-with! session 1002)))))
 
                 (zero? fop)                                     ; continuation
                 (cond
-                  (nil? op) (do (fail! session 1002) {:type :close})
+                  (nil? op) (fail-with! session 1002)
                   (or (> new-size max-message) (>= fragments max-fragments))
-                  (do (fail! session 1009) {:type :close})
+                  (fail-with! session 1009)
                   :else (let [parts (conj parts payload)]
                           (if (:fin? f)
                             (deliver-msg op parts new-size)
@@ -525,7 +567,143 @@
                 (cond
                   ;; a new data frame while a message is still in progress
                   ;; breaks the fragmentation sequence
-                  op (do (fail! session 1002) {:type :close})
-                  (> new-size max-message) (do (fail! session 1009) {:type :close})
+                  op (fail-with! session 1002)
+                  (> new-size max-message) (fail-with! session 1009)
                   (:fin? f) (deliver-msg fop (list payload) new-size)
                   :else (recur fop (list payload) new-size 1))))))))))
+
+;; --- ring.websocket.protocols ---------------------------------------------------
+;; A session is a Ring Socket: ring.websocket/send, ping, pong, close and open?
+;; work on it, from the listener's callbacks or from any other thread.
+
+(defn- ->payload
+  "Ring hands message and control data over as a String, a ByteBuffer, or a
+  byte array. A ByteBuffer is read from its position without moving it."
+  ^bytes [data]
+  (cond
+    (nil? data) empty-bytes
+    (bytes? data) data
+    (instance? ByteBuffer data) (let [bb (.duplicate ^ByteBuffer data)
+                                      out (byte-array (.remaining bb))]
+                                  (.get bb out)
+                                  out)
+    (string? data) (.getBytes ^String data "UTF-8")
+    :else (throw (IllegalArgumentException.
+                  (str "websocket data must be a String, ByteBuffer or byte array, not "
+                       (type data))))))
+
+(defn- control-payload
+  "Ping and pong data: a control frame carries at most 125 octets."
+  ^bytes [data]
+  (let [bs (->payload data)]
+    (when (> (alength bs) 125)
+      (throw (IllegalArgumentException.
+              (str "ping/pong data is " (alength bs) " bytes; at most 125"))))
+    bs))
+
+(defn- send-or-throw!
+  "Ring's sends report failure by throwing, where send! answers false."
+  [session op ^bytes payload]
+  (when-not (send-frame! session op payload)
+    (throw (java.io.IOException. (if @(:closed? session)
+                                   "websocket is closed"
+                                   "websocket write failed"))))
+  nil)
+
+(defn- ring-send! [session message]
+  (cond
+    (string? message) (send-or-throw! session 0x1 (.getBytes ^String message "UTF-8"))
+    (or (instance? ByteBuffer message) (bytes? message))
+    (send-or-throw! session 0x2 (->payload message))
+    :else (throw (IllegalArgumentException.
+                  (str "websocket message must be a String, ByteBuffer or byte array, not "
+                       (type message))))))
+
+(extend-type Session
+  p/Socket
+  (-open? [session] (not @(:closed? session)))
+  (-send [session message] (ring-send! session message))
+  (-ping [session data] (send-or-throw! session 0x9 (control-payload data)))
+  (-pong [session data] (send-or-throw! session 0xA (control-payload data)))
+  (-close [session code reason]
+    (if code
+      (close! session code (or reason ""))
+      (close! session))
+    nil)
+
+  ;; Frames go out whole under the send lock, so a send is already complete
+  ;; when it returns: the callback runs on the sender's thread, after it, and
+  ;; sends made in order arrive in order.
+  p/AsyncSocket
+  (-send-async [session message succeed fail]
+    (if-let [e (try (ring-send! session message) nil
+                    (catch Throwable e e))]
+      (fail e)
+      (succeed))))
+
+;; --- Ring listener --------------------------------------------------------------
+
+(defn- listener-calls
+  "The five Listener callbacks, plus on-ping, as fns of the session, resolved
+  once per session rather than once per message. A listener is anything
+  satisfying ring.websocket.protocols/Listener. ring.websocket extends that to
+  maps, but only once ring-core is loaded, so a plain map is called here the
+  same way it would be. :on-ping is nil when nothing listens for pings, which
+  leaves recv! answering them itself, as Ring's default does."
+  [l]
+  (let [proto? (satisfies? p/Listener l)
+        get-fn (fn [k] (when (map? l) (get l k)))
+        call (fn [proto-f k]
+               (if proto?
+                 proto-f
+                 (if-let [f (get-fn k)]
+                   (fn [s & args] (apply f s args))
+                   (fn [& _] nil))))]
+    {:on-open    (call (fn [s] (p/on-open l s)) :on-open)
+     :on-message (call (fn [s m] (p/on-message l s m)) :on-message)
+     :on-pong    (call (fn [s d] (p/on-pong l s d)) :on-pong)
+     :on-error   (call (fn [s e] (p/on-error l s e)) :on-error)
+     :on-close   (call (fn [s c r] (p/on-close l s c r)) :on-close)
+     :on-ping    (cond
+                   (satisfies? p/PingListener l) (fn [s d] (p/on-ping l s d))
+                   (get-fn :on-ping) (get-fn :on-ping)
+                   :else nil)}))
+
+(defn run-listener!
+  "Drive a Ring 1.11 websocket listener over session until the connection
+  ends: on-open, then on-message per message (a String for text, a ByteBuffer
+  for binary), on-ping / on-pong per control frame, and on-close with the
+  close code and reason last. A ping nobody listens for is answered with a
+  pong.
+
+  A callback that throws is handed to on-error, and the connection closes with
+  1011. If on-error throws too, that is rethrown once on-close has run."
+  [session listener]
+  (let [{:keys [on-open on-message on-pong on-error on-close on-ping]} (listener-calls listener)
+        ;; the hooks hand the listener the session they live on, so every
+        ;; callback sees the one same socket
+        self (volatile! nil)
+        session (cond-> (assoc session :on-pong #(on-pong @self (ByteBuffer/wrap ^bytes %)))
+                  on-ping (assoc :on-ping #(on-ping @self (ByteBuffer/wrap ^bytes %))))
+        _ (vreset! self session)
+        failed (volatile! nil)
+        fail! (fn [t]
+                (try (on-error session t)
+                     (catch Throwable t2 (vreset! failed t2)))
+                (try (close! session 1011 "") (catch Throwable _ nil))
+                (closed session))
+        end (try
+              (on-open session)
+              (loop []
+                (let [m (recv! session)]
+                  (case (:type m)
+                    :text (do (on-message session (:data m)) (recur))
+                    :binary (do (on-message session (ByteBuffer/wrap ^bytes (:data m))) (recur))
+                    m)))
+              (catch Throwable t (fail! t)))]
+    ;; whatever ended it (the peer, the handler, an error), on-close is last
+    (try (on-close session (:code end) (:reason end))
+         (catch Throwable t
+           (try (on-error session t) (catch Throwable t2 (vreset! failed t2)))))
+    (when-let [t @failed] (throw t))
+    nil))

@@ -781,6 +781,55 @@
         :else {:status 403 :headers {"Content-Type" "text/plain"}
                :body "Forbidden"}))))
 
+(defn- ws-subprotocol
+  "A Ring websocket response's :ring.websocket/protocol when it is a token
+  safe to put in a header, else nil."
+  [resp]
+  (let [v (:ring.websocket/protocol resp)]
+    (when (and (string? v) (re-matches #"[!#$%&'*+.^_`|~0-9A-Za-z-]+" v))
+      v)))
+
+(defn- ws-takeover!
+  "Answer request's opening handshake with a 101 and run session-fn, a fn of
+  the new ring-chez.websocket Session, until it returns. The connection is
+  not reused afterwards. The session runs on a plain thread (see :run!) whose
+  recv blocks bounded by SO_RCVTIMEO, so the blocking mode the fiber strategy
+  set aside at accept is restored first. Post-101 there is no response to
+  serve, so close IS the truncation signal (Igropyr); on-failure still sees a
+  session that throws.
+
+  The session inherits whatever the head read overshot into (leftover): a
+  client may pipeline its first frames in the same segment as the upgrade
+  request, and dropping them parked the session on bytes already delivered.
+  It carries the upgrade request as :request, so the handler can read its
+  path, query and headers."
+  [conn io send! request leftover on-failure subprotocol session-fn]
+  (when (send! conn (str "HTTP/1.1 101 Switching Protocols\r\n"
+                         "Upgrade: websocket\r\n"
+                         "Connection: Upgrade\r\n"
+                         "Sec-WebSocket-Accept: "
+                         (ws/accept-token (get-in request [:headers "sec-websocket-key"]))
+                         "\r\n"
+                         (when subprotocol (str "Sec-WebSocket-Protocol: " subprotocol "\r\n"))
+                         "\r\n"))
+    (native/set-blocking! conn true)
+    ;; the session owns the fd now and bounds an idle peer with its own
+    ;; SO_RCVTIMEO; the deadline is already suspended for everything past the
+    ;; read, so the sweeper leaves it be
+    ((:run! io) #(try (session-fn (assoc (ws/make-session conn leftover
+                                                          (when-let [f (:session-io io)] (f)))
+                                         :request request))
+                      (catch Throwable t
+                        (try (when on-failure
+                               (on-failure
+                                 (assoc request :ring-chez/failure {:kind :ws-session})
+                                 t))
+                             (catch Throwable _ nil)))))))
+
+(def ^:private bad-handshake
+  {:status 400 :headers {"Content-Type" "text/plain" "Connection" "close"}
+   :body "Bad WebSocket Handshake"})
+
 ;; cfg: everything about the server that does not vary per connection —
 ;; the swappable handler boxes, the hooks, and every bound and timeout. It
 ;; is built once in run-server and threaded through unchanged. It used to be
@@ -915,35 +964,7 @@
                    (when (http/send-response conn request decision (:take! io) send!)
                      (reset! (:served? entry) true)
                      (recur (:leftover r)))
-                   (when (send! conn (str "HTTP/1.1 101 Switching Protocols\r\n"
-                                          "Upgrade: websocket\r\n"
-                                          "Connection: Upgrade\r\n"
-                                          "Sec-WebSocket-Accept: "
-                                          (ws/accept-token (get-in request [:headers "sec-websocket-key"]))
-                                          "\r\n\r\n"))
-                     (native/set-blocking! conn true)
-                     ;; the session owns the fd now and bounds an idle peer with
-                     ;; its own SO_RCVTIMEO; the deadline is already suspended
-                     ;; for everything past the read, so the sweeper leaves it be
-                     ;; post-101 there is no response to serve — close IS the
-                     ;; truncation signal (Igropyr). on-failure still observes it.
-                     ;; the session inherits whatever the head read overshot
-                     ;; into: a client may pipeline its first frames in the
-                     ;; same segment as the upgrade request, and dropping them
-                     ;; parked the session on bytes already delivered
-                     ;; the session carries the upgrade request, so the
-                     ;; handler can read its path, query and headers (the
-                     ;; vhost, a token, a filter) as the guard did
-                     ((:run! io) #(try (ws-handler (assoc (ws/make-session conn (:leftover r)
-                                                                            (when-let [f (:session-io io)] (f)))
-                                                          :request request))
-                                       (catch Throwable t
-                                         (try (when on-failure
-                                                (on-failure
-                                                  (assoc request :ring-chez/failure
-                                                         {:kind :ws-session})
-                                                  t))
-                                              (catch Throwable _ nil))))))))
+                   (ws-takeover! conn io send! request (:leftover r) on-failure nil ws-handler)))
               :else
                (let [_ (do (swap! (:requests stats) inc) (swap! (:active stats) inc))
                      ;; one report per request: a handler that throws just as
@@ -993,13 +1014,29 @@
                     ;; it instead of parking on an idle conn while others
                     ;; starve. Only when no pipelined request is already
                     ;; buffered — serving that costs no park.
-                    resp (if (and (io :retire?)
+                    ;; A Ring 1.11 websocket response ({:ring.websocket/listener
+                    ;; l}) is not served at all but taken over (below). One
+                    ;; lookup on the response map: all an ordinary response pays.
+                    ws-listener (:ring.websocket/listener resp)
+                    resp (if (and (nil? ws-listener)
+                                  (io :retire?)
                                   (http/keep-alive? request)
                                   (zero? (alength ^bytes (:leftover r)))
                                   ;; last: it reserves the retirement
                                   ((io :retire?) entry))
                            (update resp :headers #(assoc (or % {}) "Connection" "close"))
                            resp)]
+                (if (some? ws-listener)
+                  ;; the request is over once the handshake is: a session can
+                  ;; last for hours, and is not a request in flight
+                  (do (swap! (:active stats) dec)
+                      ;; the same checks as the :ws-handler path: only a whole
+                      ;; RFC 6455 handshake with no declared body is upgraded
+                      (if (and (upgrade-request? request) (nil? (:body request)))
+                        (ws-takeover! conn io send! request (:leftover r) on-failure
+                                      (ws-subprotocol resp)
+                                      #(ws/run-listener! % ws-listener))
+                        (send! conn (http/response->parts bad-handshake false))))
                 (let [reusable (try (http/send-response conn request resp (:take! io) send!)
                                     ;; a throw while the body goes out (a stream
                                     ;; chunk that is not a string or bytes)
@@ -1017,7 +1054,7 @@
                                     (finally (swap! (:active stats) dec)))]
                   (when reusable
                     (reset! (:served? entry) true)
-                    (recur (:leftover r)))))))
+                    (recur (:leftover r))))))))
           ;; idle-recv! parked this conn (RFC-0017): the parked set owns it now
           ;; and a worker will pick it up when it is readable. The worker must
           ;; not release it — see worker.
@@ -1707,7 +1744,10 @@
     :max-request-bytes     request cap (default 1048576; 413/431 beyond)
     :ws-handler            fn of a ring-chez.websocket Session, run when a
                            websocket upgrade request arrives. The session's
-                           :request is the upgrade request."
+                           :request is the upgrade request. Without it, upgrade
+                           requests reach the Ring handler, which may answer
+                           with a Ring 1.11 {:ring.websocket/listener l}
+                           response (see ring-chez.websocket/run-listener!)."
   [handler opts]
   (let [strategy (get opts :strategy :threads)]
     (when-not (contains? #{:threads :fibers} strategy)
