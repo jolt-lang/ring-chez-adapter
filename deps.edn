@@ -73,8 +73,8 @@
                                                 :deps/root "ring-core"}
                                 jolt-lang/http-client
                                 {:git/url "https://github.com/jolt-lang/http-client"
-                                :git/tag "v0.1.14"
-                                :git/sha "20b5d25c265094f380f31c32f8d69c742fe5cc46"}}
+                                :git/tag "v0.1.15"
+                                :git/sha "8c87f258153581d0e98bf556b0b2e091eae0339e"}}
                    :main-opts ["-m" "ring-chez.adapter-test"]}
            :bench {:extra-paths ["test"]
                    :main-opts ["-m" "ring-chez.bench"]}}
